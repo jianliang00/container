@@ -14,13 +14,13 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
-import ContainerResource
 import Darwin
 import Foundation
 import Testing
 
 @testable import ContainerCRI
 @testable import ContainerCRIShimMacOS
+@testable import ContainerResource
 
 struct CRIShimCoreMappingTests {
     @Test
@@ -56,6 +56,28 @@ struct CRIShimCoreMappingTests {
         #expect(throws: CRIShimError.self) { try selected() }
         request.config.mounts = []
         #expect(throws: CRIShimError.self) { try selected() }
+    }
+
+    @Test
+    func stoppingSandboxIsReportedAsNotReady() {
+        let metadata = CRIShimSandboxMetadata(
+            id: "sandbox",
+            runtimeHandler: "macos",
+            sandboxImage: "example.com/macos/sandbox:latest",
+            state: .running,
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        let snapshot = SandboxSnapshot(
+            status: .stopping,
+            networks: [],
+            containers: []
+        )
+
+        let updated = metadata.applying(sandboxSnapshot: snapshot)
+
+        #expect(updated.state == .pending)
+        #expect(makeCRIPodSandbox(updated).state == .sandboxNotready)
     }
 
     @Test

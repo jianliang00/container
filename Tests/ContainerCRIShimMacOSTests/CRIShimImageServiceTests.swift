@@ -218,11 +218,17 @@ struct CRIShimImageServiceTests {
             manifests: [
                 Descriptor(
                     mediaType: MediaTypes.imageManifest,
+                    digest: "sha256:uncached-linux-manifest",
+                    size: 512,
+                    platform: Platform(arch: "arm64", os: "linux", variant: "v8")
+                ),
+                Descriptor(
+                    mediaType: MediaTypes.imageManifest,
                     digest: manifestDigest,
                     size: 1024,
                     annotations: workloadAnnotations,
                     platform: platform
-                )
+                ),
             ]
         )
         let store = MockContentStore(
@@ -246,6 +252,7 @@ struct CRIShimImageServiceTests {
 
         let record = try await CRIShimImageRecord.resolve(image: image)
 
+        #expect(try await image.manifest(for: platform).annotations == workloadAnnotations)
         #expect(record.size == 13_312)
         #expect(record.annotations[MacOSImageContract.roleAnnotation] == MacOSImageRole.workload.rawValue)
         #expect(

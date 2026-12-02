@@ -74,8 +74,7 @@ public struct ClientImage: Sendable {
     /// Returns annotations resolved from the image descriptor and the selected platform manifest.
     package func resolvedAnnotations(for platform: Platform) async throws -> [String: String] {
         var annotations = self.descriptor.annotations ?? [:]
-        let index = try await self.index()
-        guard let manifestDescriptor = index.manifests.first(where: { $0.platform == platform }) else {
+        guard let manifestDescriptor = try await matchingManifestDescriptor(for: platform) else {
             return annotations
         }
         guard let content: Content = try await contentStore.get(digest: manifestDescriptor.digest) else {
@@ -224,14 +223,17 @@ public struct ClientImage: Sendable {
     }
 
     private func manifestDescriptor(for platform: Platform) async throws -> Descriptor {
-        let index = try await self.index()
-        let desc = index.manifests.first { desc in
-            desc.platform == platform
-        }
-        guard let desc else {
+        guard let descriptor = try await matchingManifestDescriptor(for: platform) else {
             throw ContainerizationError(.unsupported, message: "platform \(platform.description)")
         }
-        return desc
+        return descriptor
+    }
+
+    private func matchingManifestDescriptor(for platform: Platform) async throws -> Descriptor? {
+        try await index().manifests.first { descriptor in
+            // The arm64 variant comparison can match before checking the OS.
+            descriptor.platform?.os == platform.os && descriptor.platform == platform
+        }
     }
 
     private func requiredContent(digest: String) async throws -> Content {

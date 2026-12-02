@@ -18,12 +18,16 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: scripts/kubelet-api-pod-smoke.sh
+Usage: scripts/kubelet-api-pod-smoke.sh [--native-sidecar]
 
 Runs an API-backed local kubelet smoke test against container-cri-shim-macos.
 The script starts temporary etcd, kube-apiserver, CRI shim, CNI config, and
 kubelet processes, then validates one macOS RuntimeClass Pod through kubectl
 and one static Pod through its mirror Pod API path.
+
+With --native-sidecar, validate a restartable init container and its app
+container in a single sandbox. Use a Kubernetes API server and Darwin kubelet
+with native sidecar support.
 
 Required:
   CONTAINER_CRI_MACOS_WORKLOAD_IMAGE   macOS workload image used by the Pod
@@ -87,10 +91,13 @@ Prerequisites:
 EOF
 }
 
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-    usage
-    exit 0
-fi
+NATIVE_SIDECAR=false
+case "${1:-}" in
+    "") ;;
+    --native-sidecar) NATIVE_SIDECAR=true ;;
+    -h | --help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KUBE_DIR="${KUBE_DIR:-${HOME}/Code/kubernetes}"
@@ -477,10 +484,15 @@ cat >"${CNI_CONFIG}" <<EOF
 }
 EOF
 
+POD_LOG_CONFIG=""
+if [[ "${NATIVE_SIDECAR}" == true ]]; then
+    POD_LOG_CONFIG="podLogsDir: \"${POD_LOG_DIR}\""
+fi
 cat >"${KUBELET_CONFIG}" <<EOF
 apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration
 staticPodPath: "${STATIC_POD_DIR}"
+${POD_LOG_CONFIG}
 containerRuntimeEndpoint: "unix://${RUNTIME_ENDPOINT}"
 imageServiceEndpoint: "unix://${RUNTIME_ENDPOINT}"
 syncFrequency: 5s
@@ -500,10 +512,11 @@ localStorageCapacityIsolation: true
 makeIPTablesUtilChains: false
 authentication:
   anonymous:
-    enabled: true
+    enabled: false
   webhook:
     enabled: false
-  x509: {}
+  x509:
+    clientCAFile: "${CERT_DIR}/ca.crt"
 authorization:
   mode: AlwaysAllow
 featureGates:
@@ -598,6 +611,100 @@ metadata:
   name: macos
 handler: macos
 EOF
+
+if [[ "${NATIVE_SIDECAR}" == true ]]; then
+    log "creating Pod with a restartable init container"
+    "${KUBECTL_BIN}" --kubeconfig "${ADMIN_KUBECONFIG}" apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${POD_NAME}
+spec:
+  nodeName: ${NODE_NAME}
+  runtimeClassName: macos
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  initContainers:
+  - name: sidecar
+    image: ${WORKLOAD_IMAGE}
+    imagePullPolicy: IfNotPresent
+    restartPolicy: Always
+    workingDir: /private/tmp/native-sidecar-smoke
+    command:
+    - /bin/sh
+    - -eu
+    - -c
+    - |
+      attempt=1
+      if [ -f starts ]; then
+        attempt=\$((\$(cat starts) + 1))
+      fi
+      trap 'test -f app-done; exit \$?' TERM
+      printf '%s\n' "\${attempt}" >starts.tmp
+      mv starts.tmp starts
+      if [ "\${attempt}" -eq 1 ]; then
+        until [ -f restart-sidecar ]; do sleep 1; done
+        exit 17
+      fi
+      while :; do sleep 1; done
+    startupProbe:
+      exec:
+        command: [/bin/sh, -ec, 'test -f starts']
+      periodSeconds: 1
+      failureThreshold: 30
+    volumeMounts:
+    - name: shared
+      mountPath: /private/tmp/native-sidecar-smoke
+  containers:
+  - name: app
+    image: ${WORKLOAD_IMAGE}
+    imagePullPolicy: IfNotPresent
+    workingDir: /private/tmp/native-sidecar-smoke
+    command:
+    - /bin/sh
+    - -eu
+    - -c
+    - |
+      test "\$(cat starts)" = 1
+      until [ -f finish-app ]; do sleep 1; done
+      touch app-done
+    volumeMounts:
+    - name: shared
+      mountPath: /private/tmp/native-sidecar-smoke
+  volumes:
+  - name: shared
+    emptyDir: {}
+EOF
+
+    sidecar_kubectl() {
+        "${KUBECTL_BIN}" --kubeconfig "${ADMIN_KUBECONFIG}" "$@"
+    }
+
+    log "checking sidecar startup before the app"
+    sidecar_kubectl wait --for=condition=Ready "pod/${POD_NAME}" --timeout=300s || fail "native sidecar Pod did not become ready"
+    sandbox_id="$(run_crictl pods --name "^${POD_NAME}$" -q)"
+    [[ -n "${sandbox_id}" && "${sandbox_id}" != *$'\n'* ]] || fail "expected one sandbox for the native sidecar Pod"
+    app_id="$(sidecar_kubectl get "pod/${POD_NAME}" -o 'jsonpath={.status.containerStatuses[0].containerID}')"
+    [[ -n "${app_id}" ]] || fail "the app container has no runtime ID"
+    app_exec() {
+        run_crictl exec --sync --transport websocket --timeout 10 "${app_id#*://}" "$@"
+    }
+
+    log "checking independent sidecar restart"
+    app_exec /usr/bin/touch restart-sidecar || fail "could not ask the sidecar to exit"
+    sidecar_kubectl wait --for='jsonpath={.status.initContainerStatuses[0].restartCount}=1' "pod/${POD_NAME}" --timeout=120s || fail "sidecar did not restart"
+    sidecar_kubectl wait --for=condition=Ready "pod/${POD_NAME}" --timeout=60s || fail "native sidecar Pod did not recover"
+    [[ "$(run_crictl pods --name "^${POD_NAME}$" -q)" == "${sandbox_id}" ]] || fail "sidecar restart replaced the sandbox"
+    [[ "$(sidecar_kubectl get "pod/${POD_NAME}" -o 'jsonpath={.status.containerStatuses[0].containerID}')" == "${app_id}" ]] || fail "sidecar restart replaced the app"
+    [[ "$(app_exec /bin/cat starts)" == 2 ]] || fail "sidecar restart did not preserve the shared volume"
+
+    log "checking Pod completion and sidecar termination"
+    app_exec /usr/bin/touch finish-app || fail "could not ask the app to exit"
+    sidecar_kubectl wait --for='jsonpath={.status.phase}=Succeeded' "pod/${POD_NAME}" --timeout=120s || fail "Pod did not complete with a running sidecar"
+    [[ "$(sidecar_kubectl get "pod/${POD_NAME}" -o 'jsonpath={.status.initContainerStatuses[0].state.terminated.exitCode}')" == 0 ]] || fail "sidecar did not shut down cleanly after the app"
+    log "native sidecar smoke test passed"
+    exit 0
+fi
 
 log "creating API-backed Pod"
 "${KUBECTL_BIN}" --kubeconfig "${ADMIN_KUBECONFIG}" apply -f - >/dev/null <<EOF

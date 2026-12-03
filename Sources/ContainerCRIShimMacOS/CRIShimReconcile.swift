@@ -394,6 +394,15 @@ public struct CRIShimMetadataReconcileStartupTask: CRIShimServerStartupTask {
                 leases: machineStateLeases
             )
         }
+        let observedAt = Date()
+        for snapshot in snapshots where snapshot.status == .stopped {
+            guard let sandboxID = snapshot.criShimSandboxID,
+                let metadata = try metadataStore.sandbox(id: sandboxID),
+                snapshot.configuration?.id == metadata.runtimeSandboxID,
+                metadata.state == .running || metadata.state == .stopped || metadata.state == .pending
+            else { continue }
+            try? metadataStore.recordResourceRelease(id: sandboxID, observedAt: observedAt, confirmed: false)
+        }
         try executor.execute(
             metadataStore: metadataStore,
             runtimeSnapshots: CRIShimRuntimeSnapshotInventory(sandboxes: snapshots)
@@ -431,6 +440,7 @@ public struct CRIShimMetadataReconcileStartupTask: CRIShimServerStartupTask {
                 try metadataStore.deleteContainer(id: container.id)
             }
             if try metadataStore.sandbox(id: lease.sandboxID) != nil {
+                try metadataStore.recordResourceRemoval(id: lease.sandboxID)
                 try metadataStore.deleteSandbox(id: lease.sandboxID)
             }
             try metadataStore.synchronizeEntityDirectories()
@@ -547,6 +557,7 @@ private struct CRIShimReconcileExecutionContext {
     }
 
     private mutating func releaseSandboxMetadata(_ step: CRIShimReconcileStep) throws {
+        try? metadataStore.recordResourceRelease(id: step.id, observedAt: now, confirmed: false)
         let updatedMetadata = try metadataStore.updateSandbox(id: step.id) { metadata in
             metadata.state = .released
             metadata.updatedAt = now

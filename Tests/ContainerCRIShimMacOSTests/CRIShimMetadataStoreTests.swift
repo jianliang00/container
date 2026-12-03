@@ -14,12 +14,66 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
+import ContainerResource
 import Foundation
 import Testing
 
 @testable import ContainerCRIShimMacOS
 
 struct CRIShimMetadataStoreTests {
+    @Test
+    func resourceReceiptSurvivesSandboxDeletionAndDoesNotRetimeOnRetry() throws {
+        let rootURL = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let store = try CRIShimMetadataStore(rootURL: rootURL)
+        let id = UUID().uuidString.lowercased()
+        let allocatedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let sandbox = CRIShimSandboxMetadata(
+            id: id, podUID: "pod-uid", namespace: "test", name: "guest",
+            runtimeHandler: "macos", sandboxImage: "test", state: .ready,
+            createdAt: allocatedAt, updatedAt: allocatedAt
+        )
+        var resources = ContainerConfiguration.Resources()
+        resources.cpus = 2
+        resources.memoryInBytes = 8 * 1024 * 1024 * 1024
+        try store.upsertSandbox(sandbox)
+        try store.recordResourceAllocation(sandbox, resources: resources)
+        let releasedAt = allocatedAt.addingTimeInterval(3)
+        let lastRunningAt = allocatedAt.addingTimeInterval(2)
+        try store.recordResourceRelease(id: id, observedAt: releasedAt, confirmed: false, lastRunningAt: lastRunningAt)
+        try store.recordResourceRelease(id: id, observedAt: releasedAt.addingTimeInterval(20), confirmed: true)
+        try store.deleteSandbox(id: id)
+        let url = rootURL.appendingPathComponent("resource-receipts").appendingPathComponent(id + ".json")
+        let receipt = try JSONDecoder.criShimMetadataDecoder.decode(CRIShimResourceReceipt.self, from: Data(contentsOf: url))
+        #expect(receipt.cpus == 2)
+        #expect(receipt.memoryBytes == resources.memoryInBytes)
+        #expect(receipt.allocatedAt == allocatedAt)
+        #expect(receipt.releasedAt == nil)
+        #expect(receipt.releaseObservedAt == releasedAt)
+        #expect(receipt.lastRunningAt == lastRunningAt)
+        #expect(try store.sandbox(id: id) == nil)
+    }
+
+    @Test
+    func deletingMetadataDoesNotCloseAnOpenResourceReceipt() throws {
+        let rootURL = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let store = try CRIShimMetadataStore(rootURL: rootURL)
+        let id = UUID().uuidString.lowercased()
+        let now = Date()
+        let sandbox = CRIShimSandboxMetadata(
+            id: id, podUID: "pod", namespace: "test", name: "guest",
+            runtimeHandler: "macos", sandboxImage: "test", state: .pending, createdAt: now, updatedAt: now
+        )
+        try store.upsertSandbox(sandbox)
+        try store.recordResourceAllocation(sandbox, resources: .init())
+        let url = rootURL.appendingPathComponent("resource-receipts").appendingPathComponent(id + ".json")
+        let before = try Data(contentsOf: url)
+        try store.deleteSandbox(id: id)
+        #expect(try store.sandbox(id: id) == nil)
+        #expect(try Data(contentsOf: url) == before)
+    }
+
     @Test
     func storesAndReloadsSandboxAndContainerMetadata() throws {
         let rootURL = makeTemporaryDirectory()

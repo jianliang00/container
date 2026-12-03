@@ -2670,6 +2670,73 @@ struct CRIShimRuntimeServerTests {
     }
 
     @Test
+    func runPodSandboxFailedRollbackKeepsReceiptOpenUntilConfirmedStop() async throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try CRIShimMetadataStore(rootURL: root, fileManager: FailSecondSandboxMetadataWrite())
+        let runtime = RecordingRuntimeManager(execSyncResult: ExecSyncResult(exitCode: 0, stdout: Data(), stderr: Data()))
+        runtime.createdSandboxStatus = .running
+        runtime.removeSandboxError = CRIShimError.unavailable("injected forced removal failure")
+        runtime.keepSandboxOnRemoveFailure = true
+        let image = CRIShimImageRecord(
+            reference: "localhost/macos-sandbox:latest", digest: "sha256:sandbox", size: 1,
+            annotations: ["org.apple.container.macos.image.role": "sandbox"]
+        )
+
+        try await withLifecycleRuntimeClient(
+            stateDirectory: root, metadataStore: store, runtimeManager: runtime, images: [image],
+            recordsResourceReceipts: true
+        ) { client in
+            var request = Runtime_V1_RunPodSandboxRequest()
+            request.runtimeHandler = "macos"
+            request.config.metadata.uid = "rollback-pod"
+            request.config.metadata.namespace = "test"
+            request.config.metadata.name = "rollback"
+            request.config.annotations = [
+                CRIShimPodResourceAnnotation.version: "v1alpha2",
+                CRIShimPodResourceAnnotation.cpuMillis: "2000",
+                CRIShimPodResourceAnnotation.memoryBytes: "4294967296",
+            ]
+            do {
+                _ = try await client.runPodSandbox(request)
+                Issue.record("Ready metadata save unexpectedly succeeded")
+            } catch let status as GRPCStatus {
+                #expect(status.message?.contains("injected Ready metadata write failure") == true)
+            }
+
+            let config = try #require(runtime.createSandboxCalls.first)
+            #expect(runtime.removeSandboxCalls.count == 1)
+            #expect(runtime.removeSandboxCalls.first?.id == config.id)
+            #expect(runtime.removeSandboxCalls.first?.force == true)
+            #expect(try await runtime.inspectSandbox(id: config.id).status == .running)
+            #expect(try store.sandbox(id: config.id)?.state == .pending)
+
+            let receiptURL = root.appendingPathComponent("resource-receipts").appendingPathComponent(config.id + ".json")
+            func receipt() throws -> CRIShimResourceReceipt {
+                try JSONDecoder.criShimMetadataDecoder.decode(CRIShimResourceReceipt.self, from: Data(contentsOf: receiptURL))
+            }
+            let open = try receipt()
+            #expect(open.id == config.id && open.runtimeSandboxID == config.id)
+            #expect(open.cpus == 2 && open.memoryBytes == 4 << 30)
+            #expect(open.releaseObservedAt == nil && open.releasedAt == nil)
+
+            var status = Runtime_V1_PodSandboxStatusRequest()
+            status.podSandboxID = config.id
+            _ = try await client.podSandboxStatus(status)
+            #expect(try receipt().releaseObservedAt == nil)
+
+            runtime.setStoppedSandbox(id: config.id)
+            _ = try await client.podSandboxStatus(status)
+            let stopped = try receipt()
+            #expect(stopped.releaseObservedAt != nil && stopped.releasedAt == nil)
+            #expect(stopped.cpus == open.cpus && stopped.memoryBytes == open.memoryBytes)
+            try await Task.sleep(for: .milliseconds(20))
+            _ = try await client.podSandboxStatus(status)
+            #expect(try receipt().releaseObservedAt == stopped.releaseObservedAt)
+        }
+    }
+
+    @Test
     func runPodSandboxAnnotationOverridesSandboxImage() async throws {
         let socketPath = "/tmp/cri-shim-sandbox-annotation-\(UUID().uuidString.prefix(8)).sock"
         let stateDirectory = makeTemporaryDirectory()
@@ -5961,6 +6028,7 @@ private func withLifecycleRuntimeClient<Result>(
     metadataStore: CRIShimMetadataStore,
     runtimeManager: RecordingRuntimeManager,
     images: [CRIShimImageRecord] = [],
+    recordsResourceReceipts: Bool = false,
     _ operation: (Runtime_V1_RuntimeServiceAsyncClient) async throws -> Result
 ) async throws -> Result {
     let socketPath = "/tmp/cri-shim-lifecycle-\(UUID().uuidString.prefix(8)).sock"
@@ -5975,7 +6043,9 @@ private func withLifecycleRuntimeClient<Result>(
                 metadataStore: metadataStore,
                 runtimeManager: runtimeManager,
                 imageManager: RecordingImageManager(images: images),
-                cniManager: RecordingCNIManager()
+                cniManager: RecordingCNIManager(),
+                recordsResourceReceipts: recordsResourceReceipts,
+                resourceReceiptLabel: nil
             )
         ],
         eventLoopGroup: group,
@@ -6006,6 +6076,25 @@ private func withLifecycleRuntimeClient<Result>(
         _ = try? await serverTask.value
         await shutdown(group)
         throw error
+    }
+}
+
+private final class FailSecondSandboxMetadataWrite: FileManager, @unchecked Sendable {
+    private let lock = NSLock()
+    private var writes = 0
+
+    override func createDirectory(
+        at url: URL, withIntermediateDirectories createIntermediates: Bool, attributes: [FileAttributeKey: Any]? = nil
+    ) throws {
+        if url.deletingLastPathComponent().lastPathComponent == "sandboxes" {
+            try lock.withLock {
+                writes += 1
+                if writes == 2 {
+                    throw CRIShimError.internalError("injected Ready metadata write failure")
+                }
+            }
+        }
+        try super.createDirectory(at: url, withIntermediateDirectories: createIntermediates, attributes: attributes)
     }
 }
 
@@ -6832,6 +6921,8 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
     var stopSandboxChangesState = true
     var stopSandboxError: (any Error)?
     var removeSandboxError: (any Error)?
+    var keepSandboxOnRemoveFailure = false
+    var createdSandboxStatus: RuntimeStatus = .stopped
     var stopSandboxWorkloadExitCode: Int32?
     var stopSandboxWorkloadExitedAt: Date?
     var stopWorkloadChangesState = true
@@ -6941,7 +7032,7 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
     ) async throws {
         sandboxSnapshots[configuration.id] = SandboxSnapshot(
             configuration: SandboxConfiguration(containerConfiguration: configuration),
-            status: .stopped,
+            status: createdSandboxStatus,
             networks: [],
             containers: [],
             workloads: []
@@ -7000,9 +7091,14 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
         id: String,
         force: Bool
     ) async throws {
-        sandboxSnapshots.removeValue(forKey: id)
         removeSandboxCalls.append((id: id, force: force))
+        if keepSandboxOnRemoveFailure, let removeSandboxError { throw removeSandboxError }
+        sandboxSnapshots.removeValue(forKey: id)
         if let removeSandboxError { throw removeSandboxError }
+    }
+
+    func setStoppedSandbox(id: String) {
+        sandboxSnapshots[id]?.status = .stopped
     }
 
     func removeSandboxRuntimeService(

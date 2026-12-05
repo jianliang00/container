@@ -84,29 +84,37 @@ public struct MacOSDiskChain: Sendable {
 
     /// Use the layout digest as the cache key so derived images share the decoded RAW disk.
     public func resolve(in store: any ContentStore) async throws -> (base: URL, overlays: [URL]) {
-        let source = try await Self.verifiedContent(base, in: store)
-        let baseURL: URL
-        if base.mediaType == MacOSImageOCIMediaTypes.chainRawBase {
-            baseURL = source.path
-        } else {
-            let layout: DiskLayout = try source.decode()
-            try validate(layout: layout)
-            baseURL = MacOSDiskRebuilder.rebuildCachePath(cacheDir: MacOSGuestCache.rebuildCacheDirectory(), manifestDigest: base.digest)
-            if !MacOSDiskRebuilder.cacheExists(at: baseURL) {
-                var paths = [String: URL]()
-                for chunk in chunks where paths[chunk.digest] == nil {
-                    paths[chunk.digest] = try await Self.verifiedContent(chunk, in: store).path
-                }
-                try MacOSDiskRebuilder.rebuild(layout: layout, chunkBlobPaths: paths, outputPath: baseURL)
-            }
-            let size = try baseURL.resourceValues(forKeys: [.fileSizeKey]).fileSize
-            guard let size, Int64(size) == logicalSize else { throw MacOSImageFormatError.invalidDiskChain("invalid decoded RAW base size") }
-        }
+        let baseURL =
+            base.mediaType == MacOSImageOCIMediaTypes.chainRawBase
+            ? try await Self.verifiedContent(base, in: store).path : try await resolveBase(in: store, requireCompletedCache: false)
         var layers = [URL]()
         for overlay in overlays {
             layers.append(try await Self.verifiedContent(overlay, in: store).path)
         }
         return (baseURL, layers)
+    }
+
+    /// Imports can attach the archived parent chain without opening the image overlays.
+    public func resolveBase(in store: any ContentStore, requireCompletedCache: Bool = true) async throws -> URL {
+        if base.mediaType == MacOSImageOCIMediaTypes.chainRawBase {
+            // The content store addresses the ingested RAW bytes by their digest.
+            guard let content: Content = try await store.get(digest: base.digest), try content.size() == UInt64(logicalSize) else {
+                throw MacOSImageFormatError.invalidDiskChain("invalid RAW image base")
+            }
+            return content.path
+        }
+        let source = try await Self.verifiedContent(base, in: store)
+        let layout: DiskLayout = try source.decode()
+        try validate(layout: layout)
+        let url = MacOSDiskRebuilder.rebuildCachePath(cacheDir: MacOSGuestCache.rebuildCacheDirectory(), manifestDigest: base.digest)
+        if !MacOSDiskRebuilder.cacheExists(at: url, expectedSize: logicalSize, requireCompletedCache: requireCompletedCache) {
+            var paths = [String: URL]()
+            for chunk in chunks where paths[chunk.digest] == nil {
+                paths[chunk.digest] = try await Self.verifiedContent(chunk, in: store).path
+            }
+            try MacOSDiskRebuilder.rebuild(layout: layout, chunkBlobPaths: paths, outputPath: url, requireCompletedCache: requireCompletedCache)
+        }
+        return url
     }
 
     public static func verifiedContent(_ descriptor: Descriptor, in store: any ContentStore) async throws -> any Content {

@@ -14,6 +14,7 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
+import CryptoKit
 import Darwin
 import Foundation
 import Testing
@@ -28,8 +29,9 @@ struct MacOSNativeDiskTests {
         let source = f.source.appendingPathComponent("base.img")
         let first = f.runtime.appendingPathComponent("first.img")
         let reference = "registry.example/mac/base@" + f.digest
+        try writeLegacyBaseReceipt(source, reference: reference)
         let initial = try #require(try MacOSNativeBaseReceipt.clone(source, to: first, immutableSource: false))
-        try initial.verify(reference: reference)
+        #expect(initial.inherit(reference: reference))
         let cache = try MacOSNativeBaseReceipt.read(source)
         let firstReceipt = try MacOSNativeBaseReceipt.read(first)
         #expect(firstReceipt.base == cache.base)
@@ -205,4 +207,16 @@ struct MacOSNativeDiskTests {
         }
         func remove() { try? FileManager.default.removeItem(at: root) }
     }
+}
+
+// Legacy node agents publish this receipt after verifying a catalog-based disk.
+func writeLegacyBaseReceipt(_ disk: URL, reference: String) throws {
+    let handle = try FileHandle(forReadingFrom: disk)
+    defer { try? handle.close() }
+    let stamp = try MacOSNativeBaseReceipt.Stamp(handle.fileDescriptor)
+    let data = try Data(contentsOf: disk)
+    let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    let base = MacOSLocalDiskBundle.Manifest.NativeBase(reference: reference, sha256: hash, size: stamp.size)
+    let receipt = MacOSNativeBaseReceipt(version: 1, base: base, stamp: stamp)
+    try JSONEncoder().encode(receipt).write(to: disk.appendingPathExtension("verified.json"))
 }

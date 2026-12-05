@@ -249,7 +249,7 @@ public struct ClientImage: Sendable {
     ) async throws -> URL {
         let cacheDir = MacOSGuestCache.rebuildCacheDirectory()
         let cachedPath = MacOSDiskRebuilder.rebuildCachePath(cacheDir: cacheDir, manifestDigest: manifestDigest)
-        if MacOSDiskRebuilder.cacheExists(at: cachedPath) {
+        if MacOSDiskRebuilder.cacheExists(at: cachedPath, expectedSize: layout.logicalSize) {
             try MacOSGuestCache.cleanInterruptedRebuilds(in: cachedPath.deletingLastPathComponent())
             return cachedPath
         }

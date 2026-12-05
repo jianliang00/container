@@ -14,7 +14,6 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
-import CryptoKit
 import Darwin
 import Foundation
 
@@ -82,45 +81,6 @@ struct MacOSNativeBaseReceipt: Codable, Sendable {
                 expected == nil || receipt.base == expected
             else { return nil }
             return Base(reference: reference, sha256: receipt.base.sha256, size: receipt.base.size)
-        }
-
-        /// Scan the OCI cache in the background. Limit a rebuild cache to one
-        /// concurrent full scan so simultaneous VM boots do not saturate it.
-        func preverify(reference: String) {
-            DispatchQueue.global(qos: .utility).async {
-                try? verify(reference: reference)
-            }
-        }
-
-        func verify(reference: String) throws {
-            try MacOSLocalDiskBundle.validateDirectory(source.deletingLastPathComponent())
-            let lock = source.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".native-base-verify.lock")
-            let lockFD = open(lock.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard lockFD >= 0 else { return }
-            defer { close(lockFD) }
-            var value = stat()
-            guard fstat(lockFD, &value) == 0, value.st_mode & S_IFMT == S_IFREG,
-                value.st_uid == geteuid(), value.st_mode & 0o077 == 0,
-                flock(lockFD, LOCK_EX | LOCK_NB) == 0
-            else { return }
-            if let cached = cachedBase(reference: reference) {
-                _ = try publish(cached)
-                return
-            }
-            let fd = try MacOSNativeBaseReceipt.openDisk(source)
-            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            defer { try? file.close() }
-            guard try Stamp(fd) == sourceStamp else { return }
-            var hash = SHA256()
-            var bytes: Int64 = 0
-            while let block = try file.read(upToCount: 4 << 20), !block.isEmpty {
-                hash.update(data: block)
-                bytes += Int64(block.count)
-            }
-            guard bytes == sourceStamp.size, try Stamp(fd) == sourceStamp else { return }
-            let base = Base(reference: reference, sha256: hash.finalize().map { String(format: "%02x", $0) }.joined(), size: bytes)
-            try MacOSNativeBaseReceipt(version: 1, base: base, stamp: sourceStamp).write(source)
-            _ = try publish(base)
         }
 
         private func publish(_ base: Base) throws -> Bool {

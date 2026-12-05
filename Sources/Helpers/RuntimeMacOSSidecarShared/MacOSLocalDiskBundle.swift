@@ -74,13 +74,15 @@ public enum MacOSLocalDiskBundle {
         public var storageGeneration: UInt64
         public var files: [File]
         public var nativeBase: NativeBase?
+        public var baseImage: String?
     }
 
     public static func install(
         storageDirectory: String, persistenceID: String, generation: UInt64, digest: String, destination: URL,
         format requestedFormat: Format = .raw, allowLegacyASIFChain: Bool = false,
+        sandboxImageDigest: String? = nil, resolveImageBase: (@Sendable () async throws -> URL)? = nil,
         createOverlay: ((URL, [URL], URL) throws -> Void)? = nil
-    ) throws {
+    ) async throws {
         guard let storage = MacOSManagedPath.canonicalPath(storageDirectory), generation > 0,
             digest.count == 64, digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
         else { throw CocoaError(.fileReadCorruptFile) }
@@ -103,11 +105,10 @@ public enum MacOSLocalDiskBundle {
             if native {
                 let result = try readManifest(
                     retainedManifest, digest: digest, persistenceID: persistenceID, generation: generation, format: requestedFormat,
-                    allowLegacyASIFChain: allowLegacyASIFChain)
+                    allowLegacyASIFChain: allowLegacyASIFChain, sandboxImageDigest: sandboxImageDigest)
                 let manifest = result.manifest
                 format = result.format
-                guard let base = manifest.nativeBase else { throw CocoaError(.fileReadCorruptFile) }
-                try validateBase(destination.appendingPathComponent("base.img"), base: base)
+                try validateBase(destination.appendingPathComponent("base.img"), base: manifest.nativeBase)
                 for entry in manifest.files where format.parents.contains(entry.name) {
                     let parent = destination.appendingPathComponent(entry.name)
                     try validateFile(parent, size: entry.size)
@@ -132,7 +133,7 @@ public enum MacOSLocalDiskBundle {
         let manifestURL = source.appendingPathComponent("disk-bundle.json")
         let (manifest, format) = try readManifest(
             manifestURL, digest: digest, persistenceID: persistenceID, generation: generation, format: requestedFormat,
-            allowLegacyASIFChain: allowLegacyASIFChain)
+            allowLegacyASIFChain: allowLegacyASIFChain, sandboxImageDigest: sandboxImageDigest)
         let createsOverlay = format.version == 4
         if createsOverlay, createOverlay == nil { throw CocoaError(.fileReadCorruptFile) }
         if fm.fileExists(atPath: pending.path) {
@@ -145,7 +146,18 @@ public enum MacOSLocalDiskBundle {
             try synchronize(pending)
             try synchronize(destination, directory: true)
         }
-        if let base = manifest.nativeBase {
+        if manifest.baseImage != nil {
+            let to = destination.appendingPathComponent("base.img")
+            if !fm.fileExists(atPath: to.path) {
+                guard let resolveImageBase else { throw CocoaError(.fileReadCorruptFile) }
+                let from = try await resolveImageBase()
+                try validateDirectory(from.deletingLastPathComponent())
+                try validateNonemptyFile(from)
+                _ = try MacOSNativeBaseReceipt.clone(from, to: to, immutableSource: false)
+            }
+            try validateBase(to, base: nil)
+            try synchronize(to)
+        } else if let base = manifest.nativeBase {
             let from = source.appendingPathComponent("base.img")
             let to = destination.appendingPathComponent("base.img")
             try validateBase(from, base: base)
@@ -184,7 +196,7 @@ public enum MacOSLocalDiskBundle {
             } else {
                 try cloneMember(manifestURL, to: retainedManifest)
             }
-            _ = try readManifest(retainedManifest, digest: digest, persistenceID: persistenceID, generation: generation, format: format)
+            _ = try readManifest(retainedManifest, digest: digest, persistenceID: persistenceID, generation: generation, format: format, sandboxImageDigest: sandboxImageDigest)
             try synchronize(retainedManifest)
         }
         try installActiveIdentity(storage: URL(fileURLWithPath: storage), runtime: destination)
@@ -194,7 +206,7 @@ public enum MacOSLocalDiskBundle {
 
     private static func readManifest(
         _ url: URL, digest: String, persistenceID: String, generation: UInt64, format requestedFormat: Format,
-        allowLegacyASIFChain: Bool = false
+        allowLegacyASIFChain: Bool = false, sandboxImageDigest: String? = nil
     ) throws -> (manifest: Manifest, format: Format) {
         let data = try readRegular(url, limit: 65536)
         guard SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest else { throw CocoaError(.fileReadCorruptFile) }
@@ -205,10 +217,20 @@ public enum MacOSLocalDiskBundle {
         } else {
             format = requestedFormat
         }
-        guard manifest.version == format.version, manifest.persistenceID == persistenceID,
+        let imageBaseVersion = (manifest.version == 6 && format == .nativeASIF) || (manifest.version == 7 && format.version == 5)
+        guard manifest.version == format.version || imageBaseVersion, manifest.persistenceID == persistenceID,
             manifest.storageGeneration == generation, manifest.files.map(\.name) == format.names,
             manifest.files.allSatisfy({ $0.size > 0 && $0.size <= 1 << 40 })
         else { throw CocoaError(.fileReadCorruptFile) }
+        if imageBaseVersion {
+            guard manifest.nativeBase == nil, let image = manifest.baseImage,
+                let sandboxImageDigest, sandboxImageDigest.hasPrefix("sha256:"), validDigest(String(sandboxImageDigest.dropFirst(7))),
+                let separator = image.firstIndex(of: "@"), separator != image.startIndex, image[image.index(after: separator)...] == sandboxImageDigest,
+                manifest.files.allSatisfy({ validDigest($0.sha256 ?? "") })
+            else { throw CocoaError(.fileReadCorruptFile) }
+            return (manifest, format)
+        }
+        guard manifest.baseImage == nil else { throw CocoaError(.fileReadCorruptFile) }
         switch format {
         case .raw:
             guard manifest.nativeBase == nil else { throw CocoaError(.fileReadCorruptFile) }
@@ -224,11 +246,8 @@ public enum MacOSLocalDiskBundle {
         value.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    // The trusted host materializer authenticates the base against its retained
-    // catalog before publishing this bundle. Import pins that immutable inode;
-    // it never downloads a base or follows an archive-controlled location.
-    private static func validateBase(_ url: URL, base: Manifest.NativeBase) throws {
-        try validateFile(url, size: base.size)
+    private static func validateBase(_ url: URL, base: Manifest.NativeBase?) throws {
+        if let base { try validateFile(url, size: base.size) } else { try validateNonemptyFile(url) }
         var value = stat()
         guard lstat(url.path, &value) == 0, value.st_mode & 0o222 == 0 else { throw CocoaError(.fileReadCorruptFile) }
     }

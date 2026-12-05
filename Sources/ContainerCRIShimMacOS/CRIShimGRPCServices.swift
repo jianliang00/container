@@ -107,6 +107,8 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
     private let handlerLogger: CRIShimGRPCHandlerLogger
     private let lifecycleCoordinator = CRIShimLifecycleCoordinator()
     private let imageGCProtection: CRIShimImageGCProtection
+    private let recordsResourceReceipts: Bool
+    private let resourceReceiptLabel: String?
     let sandboxImagePulls = CRIShimSandboxImagePulls()
 
     public init(
@@ -122,11 +124,15 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
         vmnetRecoveryController: CRIShimVMNetRecoveryController? = nil,
         streamingServer: CRIShimStreamingServer? = nil,
         handlerLogger: CRIShimGRPCHandlerLogger = .runtimeService(),
-        imageGCProtection: CRIShimImageGCProtection? = nil
+        imageGCProtection: CRIShimImageGCProtection? = nil,
+        recordsResourceReceipts: Bool = ProcessInfo.processInfo.environment["CONTAINER_CRI_RESOURCE_RECEIPTS"] == "true",
+        resourceReceiptLabel: String? = ProcessInfo.processInfo.environment["CONTAINER_CRI_RESOURCE_RECEIPT_LABEL"]
     ) {
         self.config = config
         self.versionInfo = versionInfo
         self.metadataStore = metadataStore
+        self.recordsResourceReceipts = recordsResourceReceipts
+        self.resourceReceiptLabel = resourceReceiptLabel
         self.imageGCProtection = imageGCProtection ?? CRIShimImageGCProtection(config: config, metadataStore: metadataStore, runtimeManager: runtimeManager)
         self.readinessChecker = readinessChecker
         self.runtimeManager = runtimeManager
@@ -324,6 +330,10 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             )
         }
         guard let resolved = machineState.machineState else {
+            if recordsResourceReceipts {
+                // List/Status must not mistake pending admission for failed rollback.
+                return try await withSandboxLifecycleLock(id: proposedSandboxID, provision)
+            }
             return try await provision()
         }
         guard let policy = config.machineState else {
@@ -509,6 +519,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             }
             metadata.state = .ready
             metadata.updatedAt = Date()
+            if recordsResourceReceipts, resourceReceiptLabel.map({ metadata.labels[$0] != nil }) ?? true {
+                try metadataStore.recordResourceAllocation(metadata, resources: sandboxConfiguration.resources)
+            }
             try metadataStore.upsertSandbox(metadata)
         } catch {
             let admissionError = error
@@ -540,6 +553,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                         runtimeManager: runtimeManager
                     ).cleanup(lease: leaseAcquisition.lease, policy: policy)
                     if metadataPersisted {
+                        try metadataStore.recordResourceRemoval(id: sandboxID)
                         try metadataStore.deleteSandbox(id: sandboxID)
                     }
                     try CRIShimMachineStateLeaseStore.release(
@@ -549,6 +563,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                     withExtendedLifetime(cleanupConfirmation) {}
                 case .runtimeDeletionConfirmed:
                     if metadataPersisted {
+                        try metadataStore.recordResourceRemoval(id: sandboxID)
                         try metadataStore.deleteSandbox(id: sandboxID)
                     }
                     try CRIShimMachineStateLeaseStore.release(
@@ -562,15 +577,28 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                     )
                 }
             } else {
+                var removed = !sandboxCreated
                 if sandboxCreated {
                     let runtimeSandboxID =
                         (try? metadataStore.sandbox(id: sandboxID))?.runtimeSandboxID
                         ?? machineState.machineState?.persistenceID
                         ?? sandboxID
-                    try? await runtimeManager.removeSandbox(id: runtimeSandboxID, force: true)
+                    do {
+                        try await runtimeManager.removeSandbox(id: runtimeSandboxID, force: true)
+                        removed = true
+                    } catch {
+                        removed = criRuntimeObjectIsNotFound(error)
+                    }
                 }
-                if metadataPersisted {
-                    try? metadataStore.deleteSandbox(id: sandboxID)
+                if metadataPersisted, removed || !metadataStore.hasResourceReceipt(id: sandboxID) {
+                    do {
+                        if removed {
+                            try metadataStore.recordResourceRemoval(id: sandboxID)
+                        }
+                        try metadataStore.deleteSandbox(id: sandboxID)
+                    } catch {
+                        NSLog("Retaining sandbox %@ after rollback: %@", sandboxID, String(describing: error))
+                    }
                 }
             }
             throw admissionError
@@ -761,7 +789,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             cleanupPreparation = nil
         }
         if metadata.state != .released {
-            try await stopSandboxResources(metadata: &metadata)
+            try await stopSandboxResources(metadata: &metadata, removing: true)
         }
 
         let leaseToRelease: CRIShimMachineStateLease?
@@ -788,11 +816,15 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             do {
                 try await runtimeManager.removeSandbox(id: metadata.runtimeSandboxID, force: true)
             } catch {
+                if metadataStore.hasResourceReceipt(id: metadata.id), !criRuntimeObjectIsNotFound(error) {
+                    throw error
+                }
                 try throwUnlessNotFound(error)
             }
             leaseToRelease = nil
         }
 
+        try metadataStore.recordResourceRemoval(id: metadata.id)
         let containers = try metadataStore.listContainers()
             .filter { $0.sandboxID == metadata.id }
         for container in containers {
@@ -1784,12 +1816,20 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             {
                 observed.state = metadata.state
             }
+            if snapshot.status == .stopped, snapshot.configuration?.id == metadata.runtimeSandboxID,
+                metadata.state == .running || metadata.state == .stopped
+                    || (!hasActiveContainers && metadata.state == .pending
+                        && metadata.annotations[CRIShimMachineStateAnnotation.enabled] != "true")
+            {
+                try? metadataStore.recordResourceRelease(id: metadata.id, observedAt: Date(), confirmed: false)
+            }
             return (observed, snapshot)
         case .missing:
             guard !hasActiveContainers else {
                 return (metadata, nil)
             }
             let observedAt = Date()
+            try? metadataStore.recordResourceRelease(id: metadata.id, observedAt: observedAt, confirmed: false)
             guard
                 let updated = try metadataStore.updateSandbox(
                     id: metadata.id,
@@ -1864,7 +1904,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
     }
 
     private func sandboxRuntimeIsNotFound(_ error: any Error, metadata: CRIShimSandboxMetadata) -> Bool {
-        if metadata.annotations[CRIShimMachineStateAnnotation.enabled] == "true" {
+        if metadata.annotations[CRIShimMachineStateAnnotation.enabled] == "true" || metadataStore.hasResourceReceipt(id: metadata.id) {
             return criRuntimeObjectIsNotFound(error)
         }
         return isNotFound(error)
@@ -1922,7 +1962,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
         )
     }
 
-    private func stopSandboxResources(metadata: inout CRIShimSandboxMetadata) async throws {
+    private func stopSandboxResources(metadata: inout CRIShimSandboxMetadata, removing: Bool = false) async throws {
         var firstError: (any Error)?
         func record(_ error: any Error) {
             if firstError == nil {
@@ -1933,7 +1973,19 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
         let containers = try metadataStore.listContainers()
             .filter { $0.sandboxID == metadata.id }
         var sandboxStopped = metadata.state == .stopped
+        var lastRunningAt: Date?
+        var receiptError: (any Error)?
 
+        if recordsResourceReceipts {
+            let inspectedAt = Date()
+            sandboxStopped = false
+            if let status = (try? await runtimeManager.inspectSandbox(id: metadata.runtimeSandboxID))?.status {
+                if status == .running {
+                    lastRunningAt = inspectedAt
+                }
+                sandboxStopped = status == .stopped && metadata.state == .stopped
+            }
+        }
         if !sandboxStopped {
             do {
                 try await runtimeManager.stopSandbox(
@@ -1976,6 +2028,21 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                 finalSandboxSnapshot = snapshot
             } else {
                 finalSandboxSnapshot = nil
+            }
+            if recordsResourceReceipts || metadataStore.hasResourceReceipt(id: metadata.id),
+                finalSandboxSnapshot?.status == .stopped
+                    || finalSandboxObservation.map({ observation in
+                        if case .missing = observation { return true }
+                        return false
+                    }) == true
+            {
+                do {
+                    try metadataStore.recordResourceRelease(
+                        id: metadata.id, observedAt: Date(), confirmed: false, lastRunningAt: lastRunningAt
+                    )
+                } catch {
+                    receiptError = error
+                }
             }
             let finalWorkloads = workloadSnapshotsByID(finalSandboxSnapshot)
             for container in containers where container.state == .created || container.state == .running {
@@ -2050,6 +2117,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             throw CRIShimMetadataStoreError.notFound(kind: .sandbox, id: metadata.id)
         }
         metadata = updatedMetadata
+        if !removing, let receiptError {
+            throw receiptError
+        }
     }
 
     private func resolveSandboxImage(reference: String) async throws -> CRIShimImageRecord {

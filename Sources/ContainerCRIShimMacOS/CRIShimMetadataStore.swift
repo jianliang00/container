@@ -711,6 +711,23 @@ private func shouldPreserveExitCode(_ current: Int32?, over incoming: Int32?) ->
     return current != 0 || incoming == 0
 }
 
+struct CRIShimResourceReceipt: Codable, Sendable {
+    let schemaVersion: Int
+    let id: String
+    let runtimeSandboxID: String
+    let podUID: String
+    let namespace: String
+    let name: String
+    let attempt: UInt32
+    let labels: [String: String]
+    let allocatedAt: Date
+    let cpus: Int
+    let memoryBytes: UInt64
+    var releasedAt: Date?
+    var releaseObservedAt: Date?
+    var lastRunningAt: Date?
+}
+
 // Entity stores and their shared encoder/decoder are accessed only under lock.
 public final class CRIShimMetadataStore: @unchecked Sendable {
     public let rootURL: URL
@@ -797,6 +814,126 @@ public final class CRIShimMetadataStore: @unchecked Sendable {
     public func deleteSandbox(id: String) throws {
         try withLock {
             try sandboxStore.delete(id: id)
+        }
+    }
+
+    func hasResourceReceipt(id: String) -> Bool {
+        guard let url = try? resourceReceiptURL(id: id) else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    /// Only a confirmed runtime removal can supply this observation.
+    func recordResourceRemoval(id: String) throws {
+        do {
+            try recordResourceRelease(id: id, observedAt: Date(), confirmed: false)
+        } catch is DecodingError {
+            NSLog("Retaining corrupt resource receipt for sandbox %@", id)
+        }
+    }
+
+    func recordResourceAllocation(
+        _ metadata: CRIShimSandboxMetadata,
+        resources: ContainerConfiguration.Resources
+    ) throws {
+        guard let podUID = metadata.podUID, !podUID.isEmpty,
+            let namespace = metadata.namespace, !namespace.isEmpty,
+            let name = metadata.name, !name.isEmpty
+        else { return }
+        try withLock {
+            let url = try resourceReceiptURL(id: metadata.id)
+            if FileManager.default.fileExists(atPath: url.path) {
+                try synchronizeResourceReceipt(at: url)
+                return
+            }
+            try persistResourceReceipt(
+                CRIShimResourceReceipt(
+                    schemaVersion: 1, id: metadata.id, runtimeSandboxID: metadata.runtimeSandboxID,
+                    podUID: podUID, namespace: namespace, name: name, attempt: metadata.attempt,
+                    labels: metadata.labels, allocatedAt: metadata.updatedAt,
+                    cpus: resources.cpus, memoryBytes: resources.memoryInBytes
+                ),
+                at: url
+            )
+        }
+    }
+
+    func recordResourceRelease(id: String, observedAt: Date, confirmed: Bool, lastRunningAt: Date? = nil) throws {
+        guard UUID(uuidString: id) != nil else { return }
+        try withLock {
+            try finishResourceReceipt(id: id, observedAt: observedAt, confirmed: confirmed, lastRunningAt: lastRunningAt)
+        }
+    }
+
+    private func finishResourceReceipt(id: String, observedAt: Date, confirmed: Bool, lastRunningAt: Date?) throws {
+        let url = try resourceReceiptURL(id: id)
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return
+        }
+        var receipt = try JSONDecoder.criShimMetadataDecoder.decode(CRIShimResourceReceipt.self, from: data)
+        if receipt.releaseObservedAt != nil {
+            try synchronizeResourceReceipt(at: url)
+            return
+        }
+        guard observedAt >= receipt.allocatedAt else {
+            throw CRIShimMetadataStoreError.internalError("resource release precedes allocation")
+        }
+        receipt.releaseObservedAt = observedAt
+        if let lastRunningAt, receipt.allocatedAt <= lastRunningAt, lastRunningAt <= observedAt {
+            receipt.lastRunningAt = lastRunningAt
+        }
+        if confirmed {
+            receipt.releasedAt = observedAt
+        }
+        try persistResourceReceipt(receipt, at: url)
+    }
+
+    private func resourceReceiptURL(id: String) throws -> URL {
+        guard UUID(uuidString: id) != nil else {
+            throw CRIShimMetadataStoreError.internalError("invalid resource receipt identity")
+        }
+        return rootURL.appendingPathComponent("resource-receipts", isDirectory: true)
+            .appendingPathComponent(id + ".json", isDirectory: false)
+    }
+
+    private func persistResourceReceipt(_ receipt: CRIShimResourceReceipt, at url: URL) throws {
+        let directory = url.deletingLastPathComponent()
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(
+            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
+        let temporary = directory.appendingPathComponent(UUID().uuidString + ".tmp")
+        guard fileManager.createFile(atPath: temporary.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw CRIShimMetadataStoreError.internalError("could not create private resource receipt")
+        }
+        defer { try? fileManager.removeItem(at: temporary) }
+        let handle = try FileHandle(forWritingTo: temporary)
+        do {
+            try handle.write(contentsOf: JSONEncoder.criShimMetadataEncoder.encode(receipt))
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
+        guard rename(temporary.path, url.path) == 0 else {
+            throw CRIShimMetadataStoreError.internalError("could not commit resource receipt")
+        }
+        try synchronizeResourceReceipt(at: url)
+    }
+
+    private func synchronizeResourceReceipt(at url: URL) throws {
+        for parent in [url.deletingLastPathComponent(), rootURL] {
+            let descriptor = open(parent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard descriptor >= 0 else {
+                throw CRIShimMetadataStoreError.internalError("could not open resource receipt directory")
+            }
+            defer { Darwin.close(descriptor) }
+            guard fsync(descriptor) == 0 else {
+                throw CRIShimMetadataStoreError.internalError("could not synchronize resource receipt directory")
+            }
         }
     }
 

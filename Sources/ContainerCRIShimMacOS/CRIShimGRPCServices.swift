@@ -188,6 +188,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                 response.info[CRIShimNativeASIFCapabilities.infoKey] = makeCRIStatusJSONString(
                     CRIShimNativeASIFCapabilities(policy: config.machineState)
                 )
+                response.info["container.macos.native-asif-image-base.v1"] = "true"
                 let chain = CRIShimNativeASIFChainCapabilities(policy: config.machineState)
                 response.info["container.macos.native-asif-chain.v1"] = makeCRIStatusJSONString(["enabled": chain.admissionEnabled])
                 response.info[CRIShimNativeASIFChainCapabilities.infoKey] = makeCRIStatusJSONString(chain)

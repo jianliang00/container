@@ -57,26 +57,23 @@ public enum MacOSNativeDisk {
 
     /// The runtime supplies its platform overlay creator; this transaction layer
     /// does not link DiskImageKit into guest-agent or CRI binaries.
-    @discardableResult
     public static func prepare(
         destination: URL, imageDigest: String, base: URL, hardware: URL, auxiliary: URL,
-        imageReference: String? = nil,
         createOverlay: (URL, URL) throws -> Void
-    ) throws -> (@Sendable () -> Void)? {
+    ) throws {
         try prepare(
             destination: destination, imageDigest: imageDigest, base: base, parents: [],
-            hardware: hardware, auxiliary: auxiliary, imageReference: imageReference
+            hardware: hardware, auxiliary: auxiliary
         ) { base, _, overlay in
             try createOverlay(base, overlay)
         }
     }
 
-    @discardableResult
     public static func prepare(
         destination: URL, imageDigest: String, base: URL, parents: [URL], hardware: URL, auxiliary: URL,
-        imageReference: String? = nil, compactedParent: URL? = nil,
+        compactedParent: URL? = nil,
         createOverlay: (URL, [URL], URL) throws -> Void
-    ) throws -> (@Sendable () -> Void)? {
+    ) throws {
         try checkDigest(imageDigest)
         let originalNames = parentNames(count: parents.count)
         guard originalNames.count == parents.count else { throw CocoaError(.fileReadCorruptFile) }
@@ -90,7 +87,7 @@ public enum MacOSNativeDisk {
             value.st_uid == geteuid(), value.st_mode & 0o077 == 0
         else { throw CocoaError(.fileReadNoPermission) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw POSIXError(.EBUSY) }
-        if try isPrepared(destination: destination, imageDigest: imageDigest, parentNames: originalNames) { return nil }
+        if try isPrepared(destination: destination, imageDigest: imageDigest, parentNames: originalNames) { return }
         // Imported disk bundles and initial OCI disks have separate ownership.
         for name in ["Disk.img", "disk-bundle-imported", "disk-bundle-importing"] {
             guard try !exists(destination.appendingPathComponent(name)) else { throw CocoaError(.fileWriteFileExists) }
@@ -124,7 +121,6 @@ public enum MacOSNativeDisk {
             }
             sources = [source]
         }
-        var preverification: MacOSNativeBaseReceipt.Clone?
         let artifacts = [("base.img", base), ("HardwareModel.bin", hardware), ("AuxiliaryStorage", auxiliary)] + Array(zip(parentNames, sources))
         for (name, source) in artifacts {
             let immutable = name == "base.img" || parentNames.contains(name)
@@ -133,7 +129,7 @@ public enum MacOSNativeDisk {
                 try MacOSLocalDiskBundle.validateDirectory(source.deletingLastPathComponent())
                 try MacOSLocalDiskBundle.validateNonemptyFile(source)
                 if name == "base.img" {
-                    preverification = try MacOSNativeBaseReceipt.clone(source, to: output, immutableSource: false)
+                    _ = try MacOSNativeBaseReceipt.clone(source, to: output, immutableSource: false)
                 } else {
                     let temporary = destination.appendingPathComponent(".native-template-" + UUID().uuidString)
                     defer { try? FileManager.default.removeItem(at: temporary) }
@@ -165,10 +161,7 @@ public enum MacOSNativeDisk {
         try MacOSLocalDiskBundle.synchronize(destination, directory: true)
         guard renamex_np(intent.path, destination.appendingPathComponent(marker).path, UInt32(RENAME_EXCL)) == 0 else { throw POSIXError(.EIO) }
         try MacOSLocalDiskBundle.synchronize(destination, directory: true)
-        guard let reference = imageReference, reference.hasSuffix("@" + imageDigest), base.lastPathComponent == "Disk.img",
-            let preverification, !preverification.inherit(reference: reference)
-        else { return nil }
-        return { preverification.preverify(reference: reference) }
+
     }
 
     /// A compacted instance records its selected parent count before first boot.

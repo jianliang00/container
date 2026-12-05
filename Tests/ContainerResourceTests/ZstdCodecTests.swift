@@ -134,6 +134,8 @@ struct ZstdCodecTests {
         #expect(result.withLock { $0.errors.isEmpty })
         #expect(result.withLock { $0.rebuildCount } == 1)
         #expect(!FileManager.default.fileExists(atPath: stale.path))
+        #expect(MacOSDiskRebuilder.cacheExists(at: outputURL, expectedSize: chunkLength, requireCompletedCache: true))
+        #expect(!MacOSDiskRebuilder.cacheExists(at: outputURL, expectedSize: chunkLength + 1, requireCompletedCache: true))
         // Cache reuse must not reopen a chunk that image maintenance has removed.
         try FileManager.default.removeItem(at: blobURL)
         try MacOSDiskRebuilder.rebuild(layout: layout, chunkBlobPaths: [:], outputPath: outputURL)
@@ -141,6 +143,12 @@ struct ZstdCodecTests {
         let rebuilt = try Data(contentsOf: outputURL)
         #expect(rebuilt.count == Int(chunkLength))
         #expect(Array(rebuilt) == [0, 97, 98, 99, 0, 0, 0, 0, 89, 90, 0, 0])
+        // A replacement with the same length does not inherit the completed rebuild's identity.
+        try Data(repeating: 0, count: Int(chunkLength)).write(to: outputURL, options: .atomic)
+        #expect(!MacOSDiskRebuilder.cacheExists(at: outputURL, expectedSize: chunkLength, requireCompletedCache: true))
+        #expect(throws: MacOSDiskRebuilder.RebuildError.self) {
+            try MacOSDiskRebuilder.rebuild(layout: layout, chunkBlobPaths: [:], outputPath: outputURL, requireCompletedCache: true)
+        }
     }
 
     @Test

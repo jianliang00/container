@@ -255,7 +255,6 @@ public actor MacOSSandboxService {
     var configuration: ContainerConfiguration?
     private var sandboxImageConfig: ContainerizationOCI.Image?
     private var sandboxImageConfigResolved = false
-    private var preverifyNativeBase: (@Sendable () -> Void)?
     var sessions: [String: Session] = [:]
     private var workloads: [String: WorkloadRecord] = [:]
     private var workloadSessions: [String: String] = [:]
@@ -1055,8 +1054,6 @@ extension MacOSSandboxService {
         }
 
         sandboxState = .booted
-        preverifyNativeBase?()
-        preverifyNativeBase = nil
     }
 
     private func prepareBootMountConfiguration(containerConfig: ContainerConfiguration) throws -> ContainerConfiguration {
@@ -2798,9 +2795,13 @@ extension MacOSSandboxService {
                 }
                 format = .nativeASIFOCIChain(parentCount: parents.count)
             }
-            try MacOSLocalDiskBundle.install(
+            try await MacOSLocalDiskBundle.install(
                 storageDirectory: state.storageDirectory, persistenceID: state.persistenceID, generation: generation, digest: digest, destination: root,
                 format: format, allowLegacyASIFChain: state.legacyASIFChainAllowed ?? true,
+                sandboxImageDigest: config.image.digest,
+                resolveImageBase: {
+                    try await self.resolveTemplateLayers(containerConfig: config, progressUpdate: progressUpdate, baseOnly: true).diskImage
+                },
                 createOverlay: createNativeASIFOverlay(base:parents:output:))
             return
         }
@@ -2827,10 +2828,10 @@ extension MacOSSandboxService {
             }
             let needsMerge = layers.parents.count + 2 >= MacOSDiskChain.mergeThreshold
             let merged = needsMerge ? try? MacOSASIFMergeCache.ready(manifestDigest: layers.manifestDigest) : nil
-            preverifyNativeBase = try MacOSNativeDisk.prepare(
+            try MacOSNativeDisk.prepare(
                 destination: root, imageDigest: config.image.digest, base: layers.diskImage, parents: layers.parents,
                 hardware: layers.hardwareModel, auxiliary: layers.auxiliaryStorage,
-                imageReference: requestedSandboxImageReference(for: config), compactedParent: merged,
+                compactedParent: merged,
                 createOverlay: createNativeASIFOverlay(base:parents:output:))
             if needsMerge, merged == nil, let size = layers.logicalSize {
                 Task.detached(priority: .background) { [log] in
@@ -2857,20 +2858,6 @@ extension MacOSSandboxService {
         try copyTemplateArtifactIfNeeded(from: layers.hardwareModel, to: hardwareModelPath())
         try copyTemplateArtifactIfNeeded(from: layers.auxiliaryStorage, to: auxiliaryStoragePath())
         try copyTemplateArtifactIfNeeded(from: layers.diskImage, to: diskImagePath())
-    }
-
-    private func requestedSandboxImageReference(for config: ContainerConfiguration) -> String {
-        struct SandboxImageMetadata: Decodable {
-            let sandboxImage: String
-        }
-        // CRI may resolve a cached image through another alias. Match the
-        // digest-pinned reference used by the snapshot catalog.
-        if let label = config.labels["org.apple.container.cri.macos.sandbox-metadata"],
-            let metadata = try? JSONDecoder().decode(SandboxImageMetadata.self, from: Data(label.utf8))
-        {
-            return metadata.sandboxImage
-        }
-        return config.image.reference
     }
 
     private func copyTemplateArtifactIfNeeded(from source: URL, to destination: URL) throws {
@@ -2929,7 +2916,7 @@ extension MacOSSandboxService {
         )
     }
 
-    private func resolveTemplateLayers(containerConfig: ContainerConfiguration, progressUpdate: ProgressUpdateHandler? = nil) async throws -> LayerPaths {
+    private func resolveTemplateLayers(containerConfig: ContainerConfiguration, progressUpdate: ProgressUpdateHandler? = nil, baseOnly: Bool = false) async throws -> LayerPaths {
         let resolvedImage = try await resolveSandboxImage(containerConfig: containerConfig)
         sandboxImageConfig = resolvedImage.imageConfig
         sandboxImageConfigResolved = true
@@ -2958,15 +2945,19 @@ extension MacOSSandboxService {
                 manifestDigest: resolvedImage.manifestDescriptor.digest,
                 diskLayoutDescriptor: diskLayoutDesc,
                 diskChunks: diskChunks,
-                progressUpdate: progressUpdate
+                progressUpdate: progressUpdate, requireCompletedCache: baseOnly
             )
         case .derived(_, _, let chain):
-            guard containerConfig.macosGuest?.blockDevices.first?.kind == .nativeASIFChain, MacOSNativeDisk.available else {
+            guard baseOnly || containerConfig.macosGuest?.blockDevices.first?.kind == .nativeASIFChain, MacOSNativeDisk.available else {
                 throw ContainerizationError(.unsupported, message: "ASIF derived images require explicit admission and an SDK 27 runtime on macOS 27")
             }
-            let resolved = try await chain.resolve(in: contentStore)
-            diskImagePath = resolved.base
-            parents = resolved.overlays
+            if baseOnly {
+                diskImagePath = try await chain.resolveBase(in: contentStore)
+            } else {
+                let resolved = try await chain.resolve(in: contentStore)
+                diskImagePath = resolved.base
+                parents = resolved.overlays
+            }
             logicalSize = chain.logicalSize
         }
 
@@ -2986,7 +2977,7 @@ extension MacOSSandboxService {
         manifestDigest: String,
         diskLayoutDescriptor: Descriptor,
         diskChunks: [Descriptor],
-        progressUpdate: ProgressUpdateHandler? = nil
+        progressUpdate: ProgressUpdateHandler? = nil, requireCompletedCache: Bool = false
     ) async throws -> URL {
         // Load disk layout
         guard let layoutContent: Content = try await store.get(digest: diskLayoutDescriptor.digest) else {
@@ -2999,7 +2990,7 @@ extension MacOSSandboxService {
         let cacheDir = rebuildCacheDirectory()
         let cachedPath = MacOSDiskRebuilder.rebuildCachePath(cacheDir: cacheDir, manifestDigest: manifestDigest)
 
-        if MacOSDiskRebuilder.cacheExists(at: cachedPath) {
+        if MacOSDiskRebuilder.cacheExists(at: cachedPath, expectedSize: layout.logicalSize, requireCompletedCache: requireCompletedCache) {
             try MacOSGuestCache.cleanInterruptedRebuilds(in: cachedPath.deletingLastPathComponent())
             return cachedPath
         }
@@ -3024,7 +3015,7 @@ extension MacOSSandboxService {
                 layout: layout,
                 chunkBlobPaths: chunkBlobPaths,
                 outputPath: cachedPath,
-                progressHandler: progressReporter.handler
+                progressHandler: progressReporter.handler, requireCompletedCache: requireCompletedCache
             )
         } catch {
             await progressReporter.finish()

@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 #if os(macOS)
+import Darwin
 import Foundation
 
 /// Rebuilds a complete Disk.img from chunked tar+zstd blobs described by a DiskLayout.
@@ -54,7 +55,8 @@ public enum MacOSDiskRebuilder {
         chunkBlobPaths: [String: URL],
         outputPath: URL,
         progressHandler: ((Int, Int) -> Void)? = nil,
-        maxConcurrentChunks: Int? = nil
+        maxConcurrentChunks: Int? = nil,
+        requireCompletedCache: Bool = false
     ) throws {
         let fm = FileManager.default
 
@@ -69,7 +71,7 @@ public enum MacOSDiskRebuilder {
         // from previous processes before allocating another full-size disk image.
         try MacOSGuestCache.removeInterruptedRebuilds(in: outputDir)
         // A competing process may have populated the cache while we waited.
-        if cacheExists(at: outputPath) { return }
+        if cacheExists(at: outputPath, expectedSize: layout.logicalSize, requireCompletedCache: requireCompletedCache) { return }
 
         // Use a temporary file for atomic write
         let tempPath = outputDir.appendingPathComponent(".rebuild-\(UUID().uuidString).tmp")
@@ -127,21 +129,44 @@ public enum MacOSDiskRebuilder {
                 throw error
             }
 
+            var info = stat()
+            guard fstat(outFd, &info) == 0, info.st_size == layout.logicalSize else { throw CocoaError(.fileWriteUnknown) }
+            let stamp = cacheStamp(info, at: outputPath)
+            let marked = stamp.withUnsafeBytes { fsetxattr(outFd, cacheAttribute, $0.baseAddress, $0.count, 0, 0) }
+            if marked != 0, requireCompletedCache || errno != ENOTSUP { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             guard fsync(outFd) == 0 else {
                 throw POSIXError(POSIXError.Code(rawValue: errno) ?? .EIO)
             }
         }
 
-        // Atomic rename
-        if fm.fileExists(atPath: outputPath.path) {
-            try fm.removeItem(at: outputPath)
-        }
-        try fm.moveItem(at: tempPath, to: outputPath)
+        guard rename(tempPath.path, outputPath.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
-    /// Check if a rebuild cache entry exists and is valid.
-    public static func cacheExists(at path: URL) -> Bool {
-        FileManager.default.fileExists(atPath: path.path)
+    private static let cacheAttribute = "com.apple.container.completed-rebuild.v1"
+
+    // Written on the completed temporary inode before it is published under the image's cache key.
+    private static func cacheStamp(_ info: stat, at path: URL) -> [UInt8] {
+        let key = path.deletingLastPathComponent().lastPathComponent
+        return Array("\(key):\(info.st_dev):\(info.st_ino):\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec)".utf8)
+    }
+
+    public static func cacheExists(at path: URL, expectedSize: Int64? = nil, requireCompletedCache: Bool = false) -> Bool {
+        let fd = open(path.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o022 == 0,
+            info.st_uid == geteuid() || info.st_uid == 0, info.st_size > 0,
+            expectedSize == nil || expectedSize == info.st_size
+        else { return false }
+        let expected = cacheStamp(info, at: path)
+        var actual = [UInt8](repeating: 0, count: expected.count)
+        let count = actual.withUnsafeMutableBytes { fgetxattr(fd, cacheAttribute, $0.baseAddress, $0.count, 0, 0) }
+        if count < 0 {
+            // Ordinary boots may still use cache entries created before image-based import.
+            return !requireCompletedCache && (errno == ENOATTR || errno == ENOTSUP)
+        }
+        return count == expected.count && actual == expected
     }
 
     /// Compute the rebuild cache path for a given manifest digest.

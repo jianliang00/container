@@ -22,13 +22,19 @@ public enum MacOSGuestMountMapping {
     public static let defaultSeedShareName = "seed"
     public static let defaultSeedMountPath = guestRealPath(forShareName: defaultSeedShareName)
 
+    /// Internal mount option carried from CRI admission through VM boot and restore.
+    public static let shareProjectionOption = "macos-share-projection"
+
     public struct HostPathShare: Sendable, Equatable {
         public let name: String
         public let source: String
         public let guestPath: String
         public let readOnly: Bool
 
-        public init(name: String, source: String, guestPath: String, readOnly: Bool) {
+        public let shareProjection: Bool
+
+        public init(name: String, source: String, guestPath: String, readOnly: Bool, shareProjection: Bool = false) {
+            self.shareProjection = shareProjection
             self.name = name
             self.source = source
             self.guestPath = guestPath
@@ -43,6 +49,10 @@ public enum MacOSGuestMountMapping {
                 components[index - 2] == "pods", components.count == index + 3
             else { return false }
             return plugins.contains(components[index + 1])
+        }
+
+        public var projectsIntoGuestDisk: Bool {
+            isKubernetesProjection && !shareProjection
         }
 
         public var guestRealPath: String {
@@ -92,7 +102,7 @@ public enum MacOSGuestMountMapping {
         }
 
         var baseNameCounts: [String: Int] = [:]
-        var plannedMounts: [(source: String, guestPath: String, readOnly: Bool, baseName: String)] = []
+        var plannedMounts: [(source: String, guestPath: String, readOnly: Bool, shareProjection: Bool, baseName: String)] = []
         plannedMounts.reserveCapacity(mounts.count)
 
         for mount in mounts {
@@ -121,7 +131,7 @@ public enum MacOSGuestMountMapping {
             let baseName = shareBaseName(forGuestPath: guestPath)
             baseNameCounts[baseName, default: 0] += 1
             plannedMounts.append(
-                (source: sourceURL.path, guestPath: guestPath, readOnly: mount.options.readonly, baseName: baseName)
+                (source: sourceURL.path, guestPath: guestPath, readOnly: mount.options.readonly, shareProjection: mount.options.contains(shareProjectionOption), baseName: baseName)
             )
         }
 
@@ -132,7 +142,7 @@ public enum MacOSGuestMountMapping {
                 name: shareName(baseName: planned.baseName, mountKey: mountKey, needsHashSuffix: needsHashSuffix),
                 source: planned.source,
                 guestPath: planned.guestPath,
-                readOnly: planned.readOnly
+                readOnly: planned.readOnly, shareProjection: planned.shareProjection
             )
         }
     }
@@ -140,7 +150,7 @@ public enum MacOSGuestMountMapping {
     public static func mergeHostPathMounts(_ mountGroups: [[Filesystem]]) throws -> [Filesystem] {
         var merged: [Filesystem] = []
         var seenKeys: Set<String> = []
-        var mappingsByGuestPath: [String: (source: String, readOnly: Bool)] = [:]
+        var mappingsByGuestPath: [String: (source: String, options: MountOptions)] = [:]
         var readOnlyByHostPath: [String: Bool] = [:]
 
         for mounts in mountGroups {
@@ -151,7 +161,7 @@ public enum MacOSGuestMountMapping {
                 let hostPath = normalized.source
 
                 if let existing = mappingsByGuestPath[guestPath],
-                    existing.source != hostPath || existing.readOnly != readOnly
+                    existing.source != hostPath || existing.options != normalized.options
                 {
                     throw Error.conflictingGuestPath(guestPath)
                 }
@@ -161,7 +171,7 @@ public enum MacOSGuestMountMapping {
                     throw Error.conflictingHostPath(hostPath)
                 }
 
-                mappingsByGuestPath[guestPath] = (source: hostPath, readOnly: readOnly)
+                mappingsByGuestPath[guestPath] = (source: hostPath, options: normalized.options)
                 readOnlyByHostPath[hostPath] = readOnly
 
                 let key = "\(hostPath)\u{0}\(guestPath)\u{0}\(readOnly)"
@@ -181,6 +191,9 @@ public enum MacOSGuestMountMapping {
         var options: MountOptions = []
         if mount.options.readonly {
             options.append("ro")
+        }
+        if mount.options.contains(shareProjectionOption) {
+            options.append(shareProjectionOption)
         }
         return .virtiofs(source: source, destination: destination, options: options)
     }

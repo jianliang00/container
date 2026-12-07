@@ -33,10 +33,10 @@ extension MacOSSandboxService {
             throw ContainerizationError(.invalidArgument, message: error.localizedDescription)
         }
 
-        let projections = shares.filter(\.isKubernetesProjection)
+        let projections = shares.filter { $0.projectsIntoGuestDisk }
         try reconcileProjectedVolumes(projections, failOnError: true)
         startProjectedVolumeUpdates(projections)
-        shares.removeAll(where: \.isKubernetesProjection)
+        shares.removeAll { $0.projectsIntoGuestDisk }
 
         guard !shares.isEmpty else {
             guestMountsPrepared = true

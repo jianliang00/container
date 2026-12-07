@@ -78,6 +78,22 @@ struct SandboxConfigurationTests {
     }
 
     @Test
+    func bootUsesMergedMountDeliveryMode() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let layout = MacOSSandboxLayout(root: root)
+        try layout.prepareBaseDirectories()
+        var config = try makeContainerConfiguration()
+        config.mounts = [.virtiofs(source: "/tmp/data", destination: "/opt/settings", options: ["ro"])]
+        try JSONEncoder().encode(config).write(to: layout.containerConfigurationURL)
+        #expect(try layout.loadBootConfiguration().mounts[0].options == ["ro"])
+        var sandbox = SandboxConfiguration(containerConfiguration: config)
+        sandbox.mounts[0].options.append(MacOSGuestMountMapping.shareProjectionOption)
+        try JSONEncoder().encode(sandbox).write(to: layout.sandboxConfigurationURL)
+        #expect(try layout.loadBootConfiguration().mounts[0].options == sandbox.mounts[0].options)
+    }
+
+    @Test
     func macOSSandboxLayoutBuildsExpectedPathsAndDirectories() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

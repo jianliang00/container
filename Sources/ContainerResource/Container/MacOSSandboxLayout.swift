@@ -49,6 +49,25 @@ public struct MacOSSandboxLayout: Sendable, Equatable {
         stateRootURL.appendingPathComponent("sandbox.json")
     }
 
+    /// The runtime merges workload mounts before boot. The original container
+    /// record still supplies the image, VM configuration and machine identity.
+    public func loadBootConfiguration() throws -> ContainerConfiguration {
+        let decoder = JSONDecoder()
+        var config = try decoder.decode(ContainerConfiguration.self, from: Data(contentsOf: containerConfigurationURL))
+        let sandboxData: Data
+        do {
+            sandboxData = try Data(contentsOf: sandboxConfigurationURL)
+        } catch CocoaError.fileReadNoSuchFile {
+            return config
+        }
+        let sandbox = try decoder.decode(SandboxConfiguration.self, from: sandboxData)
+        guard sandbox.id == config.id else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        config.mounts = sandbox.mounts
+        return config
+    }
+
     public var diskImageURL: URL {
         root.appendingPathComponent("Disk.img")
     }

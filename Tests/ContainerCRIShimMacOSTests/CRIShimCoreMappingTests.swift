@@ -14,6 +14,7 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
+import ContainerResource
 import Darwin
 import Foundation
 import Testing
@@ -22,6 +23,41 @@ import Testing
 @testable import ContainerCRIShimMacOS
 
 struct CRIShimCoreMappingTests {
+    @Test
+    func selectsOnlyDeclaredReadOnlyProjectionMounts() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("pods/uid/volumes/kubernetes.io~projected/custom")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        var request = Runtime_V1_CreateContainerRequest()
+        request.config.metadata.name = "builder"
+        request.config.image.image = "registry.example/build:one"
+        var mount = Runtime_V1_Mount()
+        mount.hostPath = source.path
+        mount.containerPath = "/opt/settings"
+        mount.readonly = true
+        request.config.mounts = [mount]
+        var sandbox = sandboxMetadata
+        let key = "container-macos.io/read-only-projection-shares"
+        func selected() throws -> Bool {
+            let workload = try makeCRIShimWorkloadConfiguration(id: "test", request: request, sandbox: sandbox)
+            return workload.mounts[0].options.contains(MacOSGuestMountMapping.shareProjectionOption)
+        }
+        #expect(try !selected())
+        sandbox.annotations[key] = #"{"builder":["/opt/settings"]}"#
+        #expect(try selected())
+        request.config.mounts[0].readonly = false
+        #expect(throws: CRIShimError.self) { try selected() }
+        request.config.mounts[0].readonly = true
+        request.config.mounts.append(mount)
+        #expect(throws: CRIShimError.self) { try selected() }
+        request.config.mounts = [mount]
+        request.config.mounts[0].hostPath = root.path
+        #expect(throws: CRIShimError.self) { try selected() }
+        request.config.mounts = []
+        #expect(throws: CRIShimError.self) { try selected() }
+    }
+
     @Test
     func mapsSandboxRequestToMetadata() throws {
         var request = Runtime_V1_RunPodSandboxRequest()

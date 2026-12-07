@@ -1098,7 +1098,7 @@ extension MacOSSandboxService {
     private func mountIdentitySet(_ mounts: [Filesystem]) -> Set<String> {
         Set(
             mounts.map { mount in
-                "\(mount.source)\u{0}\(mount.destination)\u{0}\(mount.options.readonly)"
+                "\(mount.source)\u{0}\(mount.destination)\u{0}\(mount.options.readonly)\u{0}\(mount.options.contains(MacOSGuestMountMapping.shareProjectionOption))"
             })
     }
 

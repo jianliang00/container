@@ -1655,8 +1655,6 @@ actor MacOSSidecarService {
         try await stopVM(beforeStop: beforeStop)
     }
 
-    private func configPath() -> URL { rootURL.appendingPathComponent("config.json") }
-
     func persistentIdentityDirectory(containerConfig: ContainerConfiguration) throws -> URL? {
         guard let storage = try persistentMachineStateRoot(containerConfig: containerConfig) else { return nil }
         let identity = storage.appendingPathComponent("Identity", isDirectory: true)
@@ -1665,8 +1663,7 @@ actor MacOSSidecarService {
     }
 
     private func loadContainerConfiguration() throws -> ContainerConfiguration {
-        let data = try Data(contentsOf: configPath())
-        return try JSONDecoder().decode(ContainerConfiguration.self, from: data)
+        try MacOSSandboxLayout(root: rootURL).loadBootConfiguration()
     }
 
     private func makeVirtualMachineConfiguration(
@@ -1782,7 +1779,7 @@ actor MacOSSidecarService {
     private func createDirectorySharingDevices(
         containerConfig: ContainerConfiguration
     ) throws -> [VZDirectorySharingDeviceConfiguration] {
-        let shares = try MacOSGuestMountMapping.hostPathShares(from: containerConfig.mounts).filter { !$0.isKubernetesProjection }
+        let shares = try MacOSGuestMountMapping.hostPathShares(from: containerConfig.mounts).filter { !$0.projectsIntoGuestDisk }
         guard !shares.isEmpty else {
             return []
         }

@@ -240,7 +240,8 @@ func makeCRIShimWorkloadConfiguration(
 
     let config = request.config
     let image = try CRIShimImageReference.resolve(config.image)
-    let mounts = try makeCRIShimMountPlan(config.mounts)
+    let paths = try readOnlyProjectionShares(sandbox?.annotations ?? [:], container: containerName(from: config))
+    let mounts = try makeCRIShimMountPlan(config.mounts, sharePaths: paths)
     return WorkloadConfiguration(
         id: containerID,
         processConfiguration: makeProcessConfiguration(config),
@@ -404,7 +405,18 @@ private enum CRIShimHostPathMount {
     case ignored
 }
 
-private func makeCRIShimMountPlan(_ mounts: [Runtime_V1_Mount]) throws -> CRIShimMountPlan {
+private func readOnlyProjectionShares(_ annotations: [String: String], container: String) throws -> Set<String> {
+    guard let raw = annotations["container-macos.io/read-only-projection-shares"] else { return [] }
+    guard let selections = try? JSONDecoder().decode([String: [String]].self, from: Data(raw.utf8)),
+        !selections.isEmpty, selections.allSatisfy({ !$0.key.isEmpty && !$0.value.isEmpty && $0.value.allSatisfy { $0.hasPrefix("/") } && Set($0.value).count == $0.value.count })
+    else {
+        throw CRIShimError.invalidArgument("invalid read-only projection share declaration")
+    }
+    return Set(selections[container] ?? [])
+}
+
+private func makeCRIShimMountPlan(_ mounts: [Runtime_V1_Mount], sharePaths: Set<String> = []) throws -> CRIShimMountPlan {
+    var matched: Set<String> = []
     var filesystems: [Filesystem] = []
     var readOnlyFiles: [ReadOnlyFileInjection] = []
     filesystems.reserveCapacity(mounts.count)
@@ -412,13 +424,24 @@ private func makeCRIShimMountPlan(_ mounts: [Runtime_V1_Mount]) throws -> CRIShi
 
     for mount in mounts {
         switch try makeCRIShimHostPathMount(mount) {
-        case .directory(let filesystem):
+        case .directory(var filesystem):
+            if sharePaths.contains(filesystem.destination) {
+                let share = MacOSGuestMountMapping.HostPathShare(name: "", source: filesystem.source, guestPath: filesystem.destination, readOnly: filesystem.options.readonly)
+                guard share.isKubernetesProjection, matched.insert(filesystem.destination).inserted else {
+                    throw CRIShimError.invalidArgument("shared projection requires one read-only kubelet directory mount at \(filesystem.destination)")
+                }
+                filesystem.options.append(MacOSGuestMountMapping.shareProjectionOption)
+            }
             filesystems.append(filesystem)
         case .regularFile(let injection):
             readOnlyFiles.append(injection)
         case .ignored:
             break
         }
+    }
+
+    guard matched == sharePaths else {
+        throw CRIShimError.invalidArgument("declared shared projection has no matching kubelet directory mount")
     }
 
     do {

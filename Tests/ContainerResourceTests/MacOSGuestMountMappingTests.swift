@@ -20,6 +20,21 @@ import Testing
 @testable import ContainerResource
 
 struct MacOSGuestMountMappingTests {
+    @Test
+    func explicitSharingSurvivesMountMerge() throws {
+        let root = makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("pods/id/volumes/kubernetes.io~projected/settings")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let mount = Filesystem.virtiofs(source: source.path, destination: "/opt/settings", options: ["ro"])
+        var shared = mount
+        shared.options.append(MacOSGuestMountMapping.shareProjectionOption)
+        let merged = try MacOSGuestMountMapping.mergeHostPathMounts([[shared], [shared]])
+        #expect(try MacOSGuestMountMapping.hostPathShares(from: merged).map(\.projectsIntoGuestDisk) == [false])
+        #expect(try MacOSGuestMountMapping.hostPathShares(from: [mount]).map(\.projectsIntoGuestDisk) == [true])
+        #expect(throws: MacOSGuestMountMapping.Error.self) { try MacOSGuestMountMapping.mergeHostPathMounts([[shared], [mount]]) }
+    }
+
     @Test func recognizesOnlyReadOnlyKubeletProjectionRoots() {
         func projected(_ path: String, readOnly: Bool = true) -> Bool {
             MacOSGuestMountMapping.HostPathShare(name: "config", source: path, guestPath: "/opt/config", readOnly: readOnly).isKubernetesProjection

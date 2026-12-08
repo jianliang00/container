@@ -1018,8 +1018,8 @@ struct CRIShimRuntimeServerTests {
         runtimeManager.removeSandboxError = nil
         _ = try await client.removePodSandbox(removeSandboxRequest)
         #expect(runtimeManager.stopSandboxCalls.count == 3)
-        #expect(runtimeManager.removeSandboxCalls.count == 1)
-        let removeSandboxCall = try #require(runtimeManager.removeSandboxCalls.first)
+        #expect(runtimeManager.removeSandboxCalls.count == 2)
+        let removeSandboxCall = try #require(runtimeManager.removeSandboxCalls.last)
         #expect(removeSandboxCall.id == runSandbox.podSandboxID)
         #expect(removeSandboxCall.force)
         #expect(try metadataStore.sandbox(id: runSandbox.podSandboxID) == nil)
@@ -7017,11 +7017,9 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
         id: String,
         force: Bool
     ) async throws {
-        if let removeSandboxError {
-            throw removeSandboxError
-        }
         sandboxSnapshots.removeValue(forKey: id)
         removeSandboxCalls.append((id: id, force: force))
+        if let removeSandboxError { throw removeSandboxError }
     }
 
     func removeSandboxRuntimeService(

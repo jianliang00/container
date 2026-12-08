@@ -23,6 +23,18 @@ import Foundation
 /// operation.
 public struct MacOSRuntimeCleanup {
     public static let pendingFilename = "runtime-cleanup-pending"
+    private static let pendingLockFilename = ".runtime-cleanup.lock"
+
+    struct ProcessIdentity: Codable, Equatable {
+        let pid: Int32
+        let startSeconds: UInt64
+        let startMicroseconds: UInt64
+    }
+
+    private struct PendingProcess: Codable, Equatable {
+        let label: String
+        let identity: ProcessIdentity
+    }
 
     struct CommandResult {
         var status: Int32
@@ -31,14 +43,18 @@ public struct MacOSRuntimeCleanup {
     }
 
     var run: (String, [String]) throws -> CommandResult = Self.runCommand
-    var processExists: (Int32) -> Bool = { kill($0, 0) == 0 || errno != ESRCH }
+    var processIdentity: (Int32) throws -> ProcessIdentity? = Self.inspectProcessIdentity
     var sleep: () -> Void = { Thread.sleep(forTimeInterval: 0.1) }
     var attempts = 50
 
     public init() {}
 
     public static func markPending(root: URL) throws {
-        try Data().write(to: root.appendingPathComponent(pendingFilename), options: .atomic)
+        try withPendingLock(root: root) {
+            if !isPending(root: root) {
+                try Data().write(to: root.appendingPathComponent(pendingFilename), options: .atomic)
+            }
+        }
     }
 
     public static func isPending(root: URL) -> Bool {
@@ -46,12 +62,55 @@ public struct MacOSRuntimeCleanup {
     }
 
     public static func clearPending(root: URL) throws {
-        let marker = root.appendingPathComponent(pendingFilename)
-        do {
-            try FileManager.default.removeItem(at: marker)
-        } catch let error as CocoaError where error.code == .fileNoSuchFile {
-            return
+        guard isPending(root: root) else { return }
+        try withPendingLock(root: root) {
+            do {
+                try FileManager.default.removeItem(at: root.appendingPathComponent(pendingFilename))
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                return
+            }
         }
+    }
+
+    private static func withPendingLock<Value>(root: URL, _ body: () throws -> Value) throws -> Value {
+        let path = root.appendingPathComponent(pendingLockFilename).path
+        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        return try body()
+    }
+
+    private static func readProcesses(root: URL) throws -> [PendingProcess] {
+        do {
+            let data = try Data(contentsOf: root.appendingPathComponent(pendingFilename))
+            return data.isEmpty ? [] : try JSONDecoder().decode([PendingProcess].self, from: data)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return []
+        }
+    }
+
+    private static func recordProcess(_ process: PendingProcess, root: URL) throws {
+        try withPendingLock(root: root) {
+            var processes = try readProcesses(root: root)
+            guard !processes.contains(process) else { return }
+            processes.append(process)
+            try JSONEncoder().encode(processes).write(
+                to: root.appendingPathComponent(pendingFilename), options: .atomic
+            )
+        }
+    }
+
+    private static func inspectProcessIdentity(_ pid: Int32) throws -> ProcessIdentity? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else {
+            if kill(pid, 0) != 0, errno == ESRCH { return nil }
+            throw ContainerizationError(.internalError, message: "cannot inspect process identity for PID \(pid)")
+        }
+        return .init(pid: pid, startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec)
     }
 
     /// Run bounded host probes off the runtime/API actor so inventory requests
@@ -97,19 +156,23 @@ public struct MacOSRuntimeCleanup {
         try validate(id: id, root: root)
         try Self.markPending(root: root)
         // Stop the parent first so it cannot bootstrap a replacement sidecar.
-        if let parentLabel {
-            try removeService(label: parentLabel)
+        let labels = [parentLabel, sidecarLabel].compactMap { $0 }
+        for label in labels {
+            try removeService(label: label, root: root)
         }
-        try removeService(label: sidecarLabel)
         let deadline = Date().addingTimeInterval(10)
         for _ in 0..<attempts {
             guard Date() < deadline else { break }
-            if try !hasOpenVMFiles(root: root) { return }
+            if try recordedProcessesHaveExited(root: root), try !hasOpenVMFiles(root: root),
+                try labels.allSatisfy({ try servicePID(label: $0) == nil })
+            {
+                return
+            }
             sleep()
         }
         throw ContainerizationError(
             .timeout,
-            message: "VM still holds sandbox files for \(id); retaining cleanup state"
+            message: "sandbox processes or VM files remain for \(id); retaining cleanup state"
         )
     }
 
@@ -123,6 +186,7 @@ public struct MacOSRuntimeCleanup {
         try validate(id: id, root: root)
         guard try serviceHasExited(label: parentLabel),
             try serviceHasExited(label: sidecarLabel),
+            try recordedProcessesHaveExited(root: root),
             try !hasOpenVMFiles(root: root)
         else {
             throw ContainerizationError(
@@ -133,8 +197,15 @@ public struct MacOSRuntimeCleanup {
     }
 
     public func serviceHasExited(label: String) throws -> Bool {
-        guard let pid = try servicePID(label: label) else { return true }
-        return pid == 0 || !processExists(pid)
+        guard let pid = try servicePID(label: label), pid != 0 else { return true }
+        return try processIdentity(pid) == nil
+    }
+
+    private func recordedProcessesHaveExited(root: URL, label: String? = nil) throws -> Bool {
+        for process in try Self.readProcesses(root: root) where label == nil || label == process.label {
+            if try processIdentity(process.identity.pid) == process.identity { return false }
+        }
+        return true
     }
 
     private func validate(id: String, root: URL) throws {
@@ -185,17 +256,26 @@ public struct MacOSRuntimeCleanup {
         )
     }
 
-    private func removeService(label: String) throws {
-        guard let pid = try servicePID(label: label) else { return }
-        let result = try run("/bin/launchctl", ["bootout", label])
+    private func removeService(label: String, root: URL) throws {
+        var bootout: CommandResult?
+        if let pid = try servicePID(label: label) {
+            // Preserve ownership before bootout can remove the job and its PID.
+            if pid > 0, let identity = try processIdentity(pid) {
+                try Self.recordProcess(.init(label: label, identity: identity), root: root)
+            }
+            if let currentPID = try servicePID(label: label) {
+                guard currentPID == pid else {
+                    throw ContainerizationError(.invalidState, message: "launchd service changed before removing \(label)")
+                }
+                bootout = try run("/bin/launchctl", ["bootout", label])
+            }
+        }
         // A failed bootout can race a successful stop by another caller.
         // Success still requires independent absence and process-exit proof.
         let deadline = Date().addingTimeInterval(10)
         for _ in 0..<attempts {
             guard Date() < deadline else { break }
-            if try servicePID(label: label) == nil,
-                pid == 0 || !processExists(pid)
-            {
+            if try servicePID(label: label) == nil, try recordedProcessesHaveExited(root: root, label: label) {
                 return
             }
             sleep()
@@ -203,7 +283,7 @@ public struct MacOSRuntimeCleanup {
         throw ContainerizationError(
             .timeout,
             message:
-                "launchd service \(label) has not exited (bootout status \(result.status)): \(result.error)"
+                "launchd service \(label) or its recorded process has not exited (bootout status \(bootout?.status.description ?? "not attempted"))"
         )
     }
 
@@ -221,17 +301,13 @@ public struct MacOSRuntimeCleanup {
             )
         }
         let roots = Set([root.standardizedFileURL.path, Self.canonicalPath(root)])
-        let paths = Set(
-            roots.flatMap {
-                ["\($0)/Disk.img", "\($0)/AuxiliaryStorage"]
-            })
         return result.output.split(separator: "\n").contains { line in
             guard line.first == "n" else { return false }
-            let name = String(line.dropFirst())
-            return paths.contains(name)
-                || paths.contains(
-                    name.replacingOccurrences(of: " (deleted)", with: "")
-                )
+            let name = line.dropFirst()
+            let deletedSuffix = " (deleted)"
+            let path = name.hasSuffix(deletedSuffix) ? name.dropLast(deletedSuffix.count) : name
+            guard roots.contains(where: { path.hasPrefix($0 + "/") }) else { return false }
+            return path.hasSuffix("/AuxiliaryStorage") || path.hasSuffix(".img") || path.hasSuffix(".asif")
         }
     }
 

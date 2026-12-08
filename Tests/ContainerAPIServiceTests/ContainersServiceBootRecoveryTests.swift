@@ -27,6 +27,21 @@ import Testing
 
 struct ContainersServiceBootRecoveryTests {
     @Test
+    func delayedStopOrExitCannotCompleteAgainstRestartedSandbox() throws {
+        var state = try makeContainerState(status: .running, networks: [], startedDate: Date())
+        state.snapshot.configuration.runtimeHandler = "container-runtime-macos"
+        let oldStop = try #require(state.statelessMacOSGeneration)
+        #expect(state.matchesRuntimeGeneration(oldStop))
+
+        state.retireRuntime()
+        state.snapshot.status = .running
+        let newStop = try #require(state.statelessMacOSGeneration)
+
+        #expect(!state.matchesRuntimeGeneration(oldStop))
+        #expect(state.matchesRuntimeGeneration(newStop))
+    }
+
+    @Test
     func pendingCleanupRejectsStatelessMacOSStartAdmission() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)

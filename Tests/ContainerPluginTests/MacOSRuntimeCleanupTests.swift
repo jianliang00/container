@@ -27,11 +27,11 @@ struct MacOSRuntimeCleanupTests {
         return root
     }
 
-    @Test
-    func nativeInspectionDetectsAnUnlinkedVMFileHeldByATestProcess() throws {
+    @Test(arguments: ["AuxiliaryStorage", "active.asif"])
+    func nativeInspectionDetectsAnUnlinkedVMFileHeldByATestProcess(filename: String) throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }
-        let file = root.appendingPathComponent("AuxiliaryStorage")
+        let file = root.appendingPathComponent(filename)
         try Data().write(to: file)
         let output = try FileHandle(forWritingTo: file)
         let child = Process()
@@ -77,7 +77,7 @@ struct MacOSRuntimeCleanupTests {
         var bootouts: [String] = []
         var cleanup = MacOSRuntimeCleanup()
         cleanup.sleep = {}
-        cleanup.processExists = { _ in false }
+        cleanup.processIdentity = { _ in nil }
         cleanup.run = { executable, args in
             if executable.hasSuffix("lsof") {
                 scans += 1
@@ -125,6 +125,7 @@ struct MacOSRuntimeCleanupTests {
         var cleanup = MacOSRuntimeCleanup()
         cleanup.attempts = 2
         cleanup.sleep = {}
+        cleanup.processIdentity = { .init(pid: $0, startSeconds: 100, startMicroseconds: 0) }
         cleanup.run = { _, args in
             args[0] == "print"
                 ? .init(status: 0, output: "pid = 42")
@@ -173,7 +174,7 @@ struct MacOSRuntimeCleanupTests {
     func parentLivenessRequiresActualProcessExit(running: Bool) throws {
         var cleanup = MacOSRuntimeCleanup()
         cleanup.run = { _, _ in .init(status: 0, output: "pid = 42") }
-        cleanup.processExists = { _ in running }
+        cleanup.processIdentity = { running ? .init(pid: $0, startSeconds: 100, startMicroseconds: 0) : nil }
         #expect(
             try cleanup.serviceHasExited(label: "gui/501/parent") == !running
         )
@@ -201,7 +202,7 @@ struct MacOSRuntimeCleanupTests {
         var removed: Set<String> = []
         var cleanup = MacOSRuntimeCleanup()
         cleanup.sleep = {}
-        cleanup.processExists = { _ in false }
+        cleanup.processIdentity = { _ in nil }
         cleanup.run = { executable, args in
             if executable.hasSuffix("lsof") {
                 return .init(status: 0, output: "")
@@ -237,8 +238,13 @@ struct MacOSRuntimeCleanupTests {
         var cleanup = MacOSRuntimeCleanup()
         cleanup.attempts = 2
         cleanup.sleep = {}
-        cleanup.processExists = { _ in true }
-        cleanup.run = { _, args in
+        var startSeconds: UInt64 = 100
+        var openASIF = false
+        cleanup.processIdentity = { .init(pid: $0, startSeconds: startSeconds, startMicroseconds: 0) }
+        cleanup.run = { executable, args in
+            if executable.hasSuffix("lsof") {
+                return .init(status: 0, output: openASIF ? "n\(root.path)/active.asif (deleted)\n" : "")
+            }
             if args[0] == "bootout" {
                 removed = true
                 return .init(status: 0, output: "")
@@ -258,5 +264,25 @@ struct MacOSRuntimeCleanupTests {
                 sidecarLabel: "gui/501/sidecar"
             )
         }
+        #expect(removed)
+        // Marking the same cleanup again must preserve the identity saved before bootout.
+        try MacOSRuntimeCleanup.markPending(root: root)
+        let retry = cleanup
+        #expect(throws: (any Error).self) {
+            try retry.stop(id: root.lastPathComponent, root: root, sidecarLabel: "gui/501/sidecar")
+        }
+        #expect(throws: (any Error).self) {
+            try retry.confirmStopped(
+                id: root.lastPathComponent, root: root, parentLabel: "gui/501/parent", sidecarLabel: "gui/501/sidecar"
+            )
+        }
+        // The same PID can be reused, but the writable disk must still be closed.
+        startSeconds = 200
+        openASIF = true
+        #expect(throws: (any Error).self) {
+            try retry.stop(id: root.lastPathComponent, root: root, sidecarLabel: "gui/501/sidecar")
+        }
+        openASIF = false
+        try retry.stop(id: root.lastPathComponent, root: root, sidecarLabel: "gui/501/sidecar")
     }
 }

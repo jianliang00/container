@@ -49,10 +49,28 @@ public actor ContainersService {
 
     struct ContainerState {
         var snapshot: ContainerSnapshot
+        var runtimeGeneration = UUID()
         var client: RuntimeClient?
         var sandboxStartTask: Task<RuntimeClient, Error>?
         var bootstrapTask: Task<RuntimeClient, Error>?
         var processStartTasks: [String: Task<StartProcessResult, Error>] = [:]
+
+        var statelessMacOSGeneration: UUID? {
+            ContainersService.isStatelessMacOSSandbox(snapshot.configuration) ? runtimeGeneration : nil
+        }
+
+        func matchesRuntimeGeneration(_ expectedGeneration: UUID?) -> Bool {
+            expectedGeneration == nil || expectedGeneration == runtimeGeneration
+        }
+
+        mutating func retireRuntime() {
+            runtimeGeneration = UUID()
+            snapshot.status = .stopped
+            snapshot.networks = []
+            client = nil
+            sandboxStartTask = nil
+            bootstrapTask = nil
+        }
 
         func getClient() throws -> RuntimeClient {
             guard let client else {
@@ -1323,7 +1341,7 @@ public actor ContainersService {
                 processID: processID,
                 client: client
             )
-            try await handleContainerExit(id: id, code: exitStatus)
+            try await handleContainerExit(id: id, code: exitStatus, expectedGeneration: state.statelessMacOSGeneration)
         }
     }
 
@@ -1358,7 +1376,7 @@ public actor ContainersService {
                 processID: processID,
                 client: client
             )
-            try await handleContainerExit(id: id, code: exitStatus)
+            try await handleContainerExit(id: id, code: exitStatus, expectedGeneration: state.statelessMacOSGeneration)
         }
     }
 
@@ -1421,11 +1439,11 @@ public actor ContainersService {
         }
 
         try await self.confirmMissingSandboxHasExited(id: id)
-        let (client, isStatelessMacOS, resolvedOptions) = try await self.lock.withLock {
-            context -> (RuntimeClient?, Bool, ContainerStopOptions) in
+        let (client, generation, resolvedOptions) = try await self.lock.withLock {
+            context -> (RuntimeClient?, UUID?, ContainerStopOptions) in
             var state = try await self.getContainerState(id: id, context: context)
             let configuration = state.snapshot.configuration
-            let isStatelessMacOS = Self.isStatelessMacOSSandbox(configuration)
+            let generation = state.statelessMacOSGeneration
             var resolvedOptions = options
             if resolvedOptions.signal == nil {
                 resolvedOptions.signal = configuration.stopSignal
@@ -1433,7 +1451,7 @@ public actor ContainersService {
             if let signal = resolvedOptions.signal {
                 _ = try Signal(signal, from: Signal.platform)
             }
-            if isStatelessMacOS {
+            if generation != nil {
                 guard state.bootstrapTask == nil,
                     state.sandboxStartTask == nil,
                     state.processStartTasks.isEmpty
@@ -1449,9 +1467,10 @@ public actor ContainersService {
                 state.snapshot.status = .stopping
                 await self.setContainerState(id, state, context: context)
             }
-            return (state.client, isStatelessMacOS, resolvedOptions)
+            return (state.client, generation, resolvedOptions)
         }
 
+        let isStatelessMacOS = generation != nil
         guard client != nil || isStatelessMacOS else {
             return
         }
@@ -1483,7 +1502,7 @@ public actor ContainersService {
                 )
             }
         }
-        try await handleContainerExit(id: id)
+        try await handleContainerExit(id: id, expectedGeneration: generation)
     }
 
     public func dial(id: String, port: UInt32) async throws -> FileHandle {
@@ -1786,13 +1805,15 @@ public actor ContainersService {
         try EXT4.EXT4Reader(blockDevice: FilePath(rootfs)).export(archive: FilePath(archive))
     }
 
-    private func handleContainerExit(id: String, code: ExitStatus? = nil) async throws {
+    private func handleContainerExit(id: String, code: ExitStatus? = nil, expectedGeneration: UUID? = nil) async throws {
         try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { [self] context in
-            try await handleContainerExit(id: id, code: code, context: context)
+            try await handleContainerExit(id: id, code: code, expectedGeneration: expectedGeneration, context: context)
         }
     }
 
-    private func handleContainerExit(id: String, code: ExitStatus?, context: AsyncLock.Context) async throws {
+    private func handleContainerExit(
+        id: String, code: ExitStatus?, expectedGeneration: UUID?, context: AsyncLock.Context
+    ) async throws {
         if let code {
             self.log.info(
                 "handling container exit",
@@ -1805,6 +1826,10 @@ public actor ContainersService {
         var state: ContainerState
         do {
             state = try self.getContainerState(id: id, context: context)
+            guard state.matchesRuntimeGeneration(expectedGeneration) else {
+                self.log.info("ignoring cleanup for a retired sandbox runtime", metadata: ["id": "\(id)"])
+                return
+            }
             if state.snapshot.status == .stopped,
                 !Self.isStatelessMacOSSandbox(state.snapshot.configuration)
             {
@@ -1869,11 +1894,7 @@ public actor ContainersService {
         }
 
         await self.exitMonitor.stopTracking(id: id)
-        state.snapshot.status = .stopped
-        state.snapshot.networks = []
-        state.client = nil
-        state.sandboxStartTask = nil
-        state.bootstrapTask = nil
+        state.retireRuntime()
         await self.setContainerState(id, state, context: context)
 
         let options = try getContainerCreationOptions(id: id)
@@ -2444,10 +2465,10 @@ public actor ContainersService {
     }
 
     private func registerContainerExitCallback(id: String) async throws {
-        try await self.exitMonitor.registerProcess(
-            id: id,
-            onExit: self.handleContainerExit
-        )
+        let generation = try self._getContainerState(id: id).statelessMacOSGeneration
+        try await self.exitMonitor.registerProcess(id: id) { [weak self] id, status in
+            try await self?.handleContainerExit(id: id, code: status, expectedGeneration: generation)
+        }
     }
 
     private func trackContainerExit(id: String, client: RuntimeClient) async throws {

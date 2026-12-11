@@ -46,8 +46,11 @@ final class MacOSSidecarClient: @unchecked Sendable {
     private let stateLock = NSLock()
     private let connectionLock = NSLock()
     private let writeLock = NSLock()
+    private let filesystemQueue = DispatchQueue(label: "container.runtime.macos.sidecar.filesystem", qos: .utility)
+    private let filesystemLock = NSLock()
 
     private var controlFD: Int32 = -1
+    private var filesystemFD: Int32 = -1
     private var controlReaderFD: Int32 = -1
     private var controlGeneration: UInt64 = 0
     private var subscribedControlGeneration: UInt64?
@@ -420,31 +423,19 @@ final class MacOSSidecarClient: @unchecked Sendable {
     }
 
     func fsBegin(port: UInt32, request payload: MacOSSidecarFSBeginRequestPayload) throws {
-        _ = try requestResponse(
-            MacOSSidecarRequest(method: .fsBegin, port: port, fsBegin: payload),
-            socketConnectRetries: 1
-        )
+        _ = try requestFilesystem(.init(method: .fsBegin, port: port, fsBegin: payload))
     }
 
     func fsChunk(request payload: MacOSSidecarFSChunkRequestPayload) throws {
-        _ = try requestResponse(
-            MacOSSidecarRequest(method: .fsChunk, fsChunk: payload),
-            socketConnectRetries: 1
-        )
+        _ = try requestFilesystem(.init(method: .fsChunk, fsChunk: payload))
     }
 
     func fsEnd(request payload: MacOSSidecarFSEndRequestPayload) throws {
-        _ = try requestResponse(
-            MacOSSidecarRequest(method: .fsEnd, fsEnd: payload),
-            socketConnectRetries: 1
-        )
+        _ = try requestFilesystem(.init(method: .fsEnd, fsEnd: payload))
     }
 
     func fsReadBegin(port: UInt32, request payload: MacOSSidecarFSReadBeginRequestPayload) throws -> MacOSSidecarFSReadBeginResponsePayload {
-        let response = try requestResponse(
-            MacOSSidecarRequest(method: .fsReadBegin, port: port, fsReadBegin: payload),
-            socketConnectRetries: 1
-        )
+        let response = try requestFilesystem(.init(method: .fsReadBegin, port: port, fsReadBegin: payload))
         guard let data = response.data else {
             throw ContainerizationError(.internalError, message: "sidecar fsReadBegin response missing data")
         }
@@ -452,30 +443,74 @@ final class MacOSSidecarClient: @unchecked Sendable {
     }
 
     func fsReadChunk(request payload: MacOSSidecarFSReadChunkRequestPayload) throws -> Data? {
-        let response = try requestResponse(
-            MacOSSidecarRequest(method: .fsReadChunk, fsReadChunk: payload),
-            socketConnectRetries: 1
-        )
-        return response.data
+        try requestFilesystem(.init(method: .fsReadChunk, fsReadChunk: payload)).data
     }
 
     func fsReadEnd(txID: String) throws {
-        _ = try requestResponse(
-            MacOSSidecarRequest(method: .fsReadEnd, processID: txID),
-            socketConnectRetries: 1
-        )
+        _ = try requestFilesystem(.init(method: .fsReadEnd, processID: txID))
     }
 
     func fsListDir(port: UInt32, path: String, txID: String) throws -> [MacOSSidecarFSListDirEntry] {
         let payload = MacOSSidecarFSListDirRequestPayload(txID: txID, path: path)
-        let response = try requestResponse(
-            MacOSSidecarRequest(method: .fsListDir, port: port, fsListDir: payload),
-            socketConnectRetries: 1
-        )
+        let response = try requestFilesystem(.init(method: .fsListDir, port: port, fsListDir: payload))
         guard let data = response.data else {
             throw ContainerizationError(.internalError, message: "sidecar fsListDir response missing data")
         }
         return try JSONDecoder().decode([MacOSSidecarFSListDirEntry].self, from: data)
+    }
+
+    func performFilesystem<Value: Sendable>(_ operation: @escaping @Sendable () throws -> Value) async throws -> Value {
+        try await withCheckedThrowingContinuation { continuation in
+            filesystemQueue.async {
+                continuation.resume(with: Result(catching: operation))
+            }
+        }
+    }
+
+    private func requestFilesystem(_ request: MacOSSidecarRequest) throws -> MacOSSidecarResponse {
+        filesystemLock.lock()
+        defer { filesystemLock.unlock() }
+
+        let response: MacOSSidecarResponse
+        do {
+            if filesystemFD < 0 {
+                filesystemFD = try connectControlSocket(retries: 1)
+                _ = Darwin.fcntl(filesystemFD, F_SETFD, FD_CLOEXEC)
+            }
+            let deadline = DispatchTime.now() + requestTimeoutSeconds
+            func remainingMilliseconds() throws -> Int32 {
+                let now = DispatchTime.now().uptimeNanoseconds
+                guard deadline.uptimeNanoseconds > now else { throw POSIXError(.ETIMEDOUT) }
+                let remaining = deadline.uptimeNanoseconds - now
+                return Int32(min(1 + (remaining - 1) / 1_000_000, UInt64(Int32.max)))
+            }
+            try MacOSSidecarSocketIO.writeJSONFrame(
+                MacOSSidecarEnvelope.request(request), fd: filesystemFD, timeoutMilliseconds: try remainingMilliseconds()
+            )
+            let envelope = try MacOSSidecarSocketIO.readJSONFrame(
+                MacOSSidecarEnvelope.self, fd: filesystemFD, timeoutMilliseconds: try remainingMilliseconds()
+            )
+            guard envelope.kind == .response, let result = envelope.response, result.requestID == request.requestID else {
+                throw ContainerizationError(.internalError, message: "invalid sidecar filesystem response")
+            }
+            response = result
+        } catch {
+            closeFilesystemConnection()
+            let failure = error as NSError
+            if failure.domain == NSPOSIXErrorDomain, failure.code == Int(ETIMEDOUT) {
+                throw ContainerizationError(.timeout, message: "sidecar filesystem request \(request.method.rawValue) timed out; completion is unknown")
+            }
+            throw classifiedTransportFailure(error, distinguish: false)
+        }
+        try validate(response: response, expectedRequestID: request.requestID)
+        return response
+    }
+
+    private func closeFilesystemConnection() {
+        guard filesystemFD >= 0 else { return }
+        _ = Darwin.shutdown(filesystemFD, SHUT_RDWR)
+        Darwin.close(filesystemFD)
+        filesystemFD = -1
     }
 
     func closeControlConnection() {
@@ -510,6 +545,9 @@ final class MacOSSidecarClient: @unchecked Sendable {
                 waiter.semaphore.signal()
             }
         }
+        filesystemLock.lock()
+        closeFilesystemConnection()
+        filesystemLock.unlock()
     }
 
     private func request(

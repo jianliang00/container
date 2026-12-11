@@ -24,49 +24,47 @@ extension MacOSSandboxService {
     @Sendable
     public func fsBegin(_ message: XPCMessage) async throws -> XPCMessage {
         let payload = try message.fsBeginRequest()
-        try sendFSBegin(payload)
+        try await sendFSBegin(payload)
         return message.reply()
     }
 
     @Sendable
     public func fsChunk(_ message: XPCMessage) async throws -> XPCMessage {
         let payload = try message.fsChunkRequest()
-        try sendFSChunk(payload)
+        try await sendFSChunk(payload)
         return message.reply()
     }
 
     @Sendable
     public func fsEnd(_ message: XPCMessage) async throws -> XPCMessage {
         let payload = try message.fsEndRequest()
-        try sendFSEnd(payload)
+        try await sendFSEnd(payload)
         return message.reply()
     }
 
-    func sendFSBegin(_ payload: MacOSSidecarFSBeginRequestPayload) throws {
-        guard let client = sidecarHandle?.client else {
-            throw ContainerizationError(.invalidState, message: "macOS sidecar is not initialized")
+    func sendFSBegin(_ payload: MacOSSidecarFSBeginRequestPayload) async throws {
+        let port = try guestAgentPort()
+        try await withSidecarFilesystem { client in
+            try client.fsBegin(port: port, request: payload)
         }
-        try client.fsBegin(port: guestAgentPort(), request: payload)
     }
 
-    func sendFSChunk(_ payload: MacOSSidecarFSChunkRequestPayload) throws {
-        guard let client = sidecarHandle?.client else {
-            throw ContainerizationError(.invalidState, message: "macOS sidecar is not initialized")
+    func sendFSChunk(_ payload: MacOSSidecarFSChunkRequestPayload) async throws {
+        try await withSidecarFilesystem { client in
+            try client.fsChunk(request: payload)
         }
-        try client.fsChunk(request: payload)
     }
 
-    func sendFSEnd(_ payload: MacOSSidecarFSEndRequestPayload) throws {
-        guard let client = sidecarHandle?.client else {
-            throw ContainerizationError(.invalidState, message: "macOS sidecar is not initialized")
+    func sendFSEnd(_ payload: MacOSSidecarFSEndRequestPayload) async throws {
+        try await withSidecarFilesystem { client in
+            try client.fsEnd(request: payload)
         }
-        try client.fsEnd(request: payload)
     }
 
     @Sendable
     public func fsReadBegin(_ message: XPCMessage) async throws -> XPCMessage {
         let payload = try message.fsReadBeginRequest()
-        let result = try sendFSReadBegin(payload)
+        let result = try await sendFSReadBegin(payload)
         let reply = message.reply()
         reply.set(key: RuntimeKeys.fsPayload.rawValue, value: try JSONEncoder().encode(result))
         return reply
@@ -75,7 +73,7 @@ extension MacOSSandboxService {
     @Sendable
     public func fsReadChunk(_ message: XPCMessage) async throws -> XPCMessage {
         let payload = try message.fsReadChunkRequest()
-        let data = try sendFSReadChunk(payload)
+        let data = try await sendFSReadChunk(payload)
         let reply = message.reply()
         if let data {
             reply.set(key: RuntimeKeys.fsPayload.rawValue, value: data)
@@ -92,45 +90,50 @@ extension MacOSSandboxService {
         guard let txID = decoded["txID"] else {
             throw ContainerizationError(.invalidArgument, message: "missing txID in filesystem read end payload")
         }
-        try sendFSReadEnd(txID: txID)
+        try await sendFSReadEnd(txID: txID)
         return message.reply()
     }
 
     @Sendable
     public func fsListDir(_ message: XPCMessage) async throws -> XPCMessage {
         let payload = try message.fsListDirRequest()
-        let entries = try sendFSListDir(payload)
+        let entries = try await sendFSListDir(payload)
         let reply = message.reply()
         reply.set(key: RuntimeKeys.fsPayload.rawValue, value: try JSONEncoder().encode(entries))
         return reply
     }
 
-    func sendFSReadBegin(_ payload: MacOSSidecarFSReadBeginRequestPayload) throws -> MacOSSidecarFSReadBeginResponsePayload {
-        guard let client = sidecarHandle?.client else {
-            throw ContainerizationError(.invalidState, message: "macOS sidecar is not initialized")
+    func sendFSReadBegin(_ payload: MacOSSidecarFSReadBeginRequestPayload) async throws -> MacOSSidecarFSReadBeginResponsePayload {
+        let port = try guestAgentPort()
+        return try await withSidecarFilesystem { client in
+            try client.fsReadBegin(port: port, request: payload)
         }
-        return try client.fsReadBegin(port: guestAgentPort(), request: payload)
     }
 
-    func sendFSReadChunk(_ payload: MacOSSidecarFSReadChunkRequestPayload) throws -> Data? {
-        guard let client = sidecarHandle?.client else {
-            throw ContainerizationError(.invalidState, message: "macOS sidecar is not initialized")
+    func sendFSReadChunk(_ payload: MacOSSidecarFSReadChunkRequestPayload) async throws -> Data? {
+        try await withSidecarFilesystem { client in
+            try client.fsReadChunk(request: payload)
         }
-        return try client.fsReadChunk(request: payload)
     }
 
-    func sendFSReadEnd(txID: String) throws {
-        guard let client = sidecarHandle?.client else {
-            throw ContainerizationError(.invalidState, message: "macOS sidecar is not initialized")
+    func sendFSReadEnd(txID: String) async throws {
+        try await withSidecarFilesystem { client in
+            try client.fsReadEnd(txID: txID)
         }
-        try client.fsReadEnd(txID: txID)
     }
 
-    func sendFSListDir(_ payload: MacOSSidecarFSListDirRequestPayload) throws -> [MacOSSidecarFSListDirEntry] {
+    func sendFSListDir(_ payload: MacOSSidecarFSListDirRequestPayload) async throws -> [MacOSSidecarFSListDirEntry] {
+        let port = try guestAgentPort()
+        return try await withSidecarFilesystem { client in
+            try client.fsListDir(port: port, path: payload.path, txID: payload.txID)
+        }
+    }
+
+    private func withSidecarFilesystem<Value: Sendable>(_ operation: @escaping @Sendable (MacOSSidecarClient) throws -> Value) async throws -> Value {
         guard let client = sidecarHandle?.client else {
             throw ContainerizationError(.invalidState, message: "macOS sidecar is not initialized")
         }
-        return try client.fsListDir(port: guestAgentPort(), path: payload.path, txID: payload.txID)
+        return try await client.performFilesystem { try operation(client) }
     }
 
     func guestAgentPort() throws -> UInt32 {

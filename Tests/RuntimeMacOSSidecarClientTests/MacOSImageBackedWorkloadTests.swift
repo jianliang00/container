@@ -1604,7 +1604,7 @@ private final class RecordingSidecarServer: @unchecked Sendable {
     private let done = DispatchSemaphore(value: 0)
     private let errorBox = LockedBox<Error?>(nil)
     private let listenFD = LockedBox<Int32?>(nil)
-    private let clientFD = LockedBox<Int32?>(nil)
+    private let clientFDs = LockedBox<Set<Int32>?>([])
 
     init(
         socketPath: String,
@@ -1624,101 +1624,114 @@ private final class RecordingSidecarServer: @unchecked Sendable {
 
     func start() {
         Thread.detachNewThread { [self] in
-            defer { done.signal() }
-            do {
-                guard let listeningFD = listenFD.withLock({ $0 }) else {
-                    return
-                }
+            let handlers = DispatchGroup()
+            defer {
+                handlers.wait()
+                done.signal()
+            }
+            while let listeningFD = listenFD.withLock({ $0 }) {
                 let accepted = Darwin.accept(listeningFD, nil, nil)
                 guard accepted >= 0 else {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-                clientFD.withLock { $0 = accepted }
-                defer {
-                    let ownedClientFD = clientFD.withLock { fd -> Int32? in
-                        guard fd == accepted else {
-                            return nil
-                        }
-                        fd = nil
-                        return accepted
+                    let code = errno
+                    if listenFD.withLock({ $0 }) != nil {
+                        errorBox.withLock { $0 = POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
                     }
-                    closeIfValid(ownedClientFD)
+                    return
                 }
+                guard clientFDs.withLock({ $0?.insert(accepted).inserted ?? false }) else {
+                    Darwin.close(accepted)
+                    return
+                }
+                handlers.enter()
+                Thread.detachNewThread { [self] in
+                    defer {
+                        handlers.leave()
+                        clientFDs.withLock { clients in
+                            _ = clients?.remove(accepted)
+                            Darwin.close(accepted)
+                        }
+                    }
+                    handleClient(accepted)
+                }
+            }
+        }
+    }
 
-                var readTransactions: [String: Data] = [:]
-                while true {
-                    let envelope = try MacOSSidecarSocketIO.readJSONFrame(MacOSSidecarEnvelope.self, fd: accepted)
-                    guard envelope.kind == .request, let request = envelope.request else {
+    private func handleClient(_ accepted: Int32) {
+        do {
+            var readTransactions: [String: Data] = [:]
+            while true {
+                let envelope = try MacOSSidecarSocketIO.readJSONFrame(MacOSSidecarEnvelope.self, fd: accepted)
+                guard envelope.kind == .request, let request = envelope.request else {
+                    continue
+                }
+                requests.withLock { $0.append(request) }
+
+                switch request.method {
+                case .fsBegin, .fsChunk, .fsEnd:
+                    try writeResponse(.success(requestID: request.requestID), to: accepted)
+
+                case .fsReadBegin:
+                    guard let payload = request.fsReadBegin, let data = guestFiles[payload.path] else {
+                        try writeResponse(
+                            .failure(requestID: request.requestID, code: "notFound", message: "guest file not found"),
+                            to: accepted
+                        )
                         continue
                     }
-                    requests.withLock { $0.append(request) }
+                    readTransactions[payload.txID] = data
+                    let response = MacOSSidecarFSReadBeginResponsePayload(fileType: .file, size: UInt64(data.count))
+                    try writeResponse(
+                        .success(requestID: request.requestID, data: try JSONEncoder().encode(response)),
+                        to: accepted
+                    )
 
-                    switch request.method {
-                    case .fsBegin, .fsChunk, .fsEnd:
-                        try writeResponse(.success(requestID: request.requestID), to: accepted)
-
-                    case .fsReadBegin:
-                        guard let payload = request.fsReadBegin, let data = guestFiles[payload.path] else {
-                            try writeResponse(
-                                .failure(requestID: request.requestID, code: "notFound", message: "guest file not found"),
-                                to: accepted
-                            )
-                            continue
-                        }
-                        readTransactions[payload.txID] = data
-                        let response = MacOSSidecarFSReadBeginResponsePayload(fileType: .file, size: UInt64(data.count))
+                case .fsReadChunk:
+                    guard let payload = request.fsReadChunk, let data = readTransactions[payload.txID] else {
                         try writeResponse(
-                            .success(requestID: request.requestID, data: try JSONEncoder().encode(response)),
+                            .failure(requestID: request.requestID, code: "notFound", message: "read transaction not found"),
                             to: accepted
                         )
-
-                    case .fsReadChunk:
-                        guard let payload = request.fsReadChunk, let data = readTransactions[payload.txID] else {
-                            try writeResponse(
-                                .failure(requestID: request.requestID, code: "notFound", message: "read transaction not found"),
-                                to: accepted
-                            )
-                            continue
-                        }
-                        let start = min(Int(payload.offset), data.count)
-                        let end = min(start + max(0, payload.maxLength), data.count)
-                        try writeResponse(
-                            .success(requestID: request.requestID, data: data.subdata(in: start..<end)),
-                            to: accepted
-                        )
-
-                    case .fsReadEnd:
-                        if let txID = request.processID {
-                            readTransactions.removeValue(forKey: txID)
-                        }
-                        try writeResponse(.success(requestID: request.requestID), to: accepted)
-
-                    case .processStart:
-                        try writeResponse(.success(requestID: request.requestID), to: accepted)
-                        if let processID = request.processID, shouldEmitImmediateExit(for: processID, prefixes: immediateExitPrefixes) {
-                            try writeEvent(.init(event: .processExit, processID: processID, exitCode: 0), to: accepted)
-                        }
-
-                    case .processSignal:
-                        try writeResponse(.success(requestID: request.requestID), to: accepted)
-                        if let processID = request.processID, shouldEmitImmediateExit(for: processID, prefixes: exitOnSignalPrefixes) {
-                            try writeEvent(.init(event: .processExit, processID: processID, exitCode: 0), to: accepted)
-                        }
-
-                    default:
-                        try writeResponse(.success(requestID: request.requestID), to: accepted)
+                        continue
                     }
+                    let start = min(Int(payload.offset), data.count)
+                    let end = min(start + max(0, payload.maxLength), data.count)
+                    try writeResponse(
+                        .success(requestID: request.requestID, data: data.subdata(in: start..<end)),
+                        to: accepted
+                    )
+
+                case .fsReadEnd:
+                    if let txID = request.processID {
+                        readTransactions.removeValue(forKey: txID)
+                    }
+                    try writeResponse(.success(requestID: request.requestID), to: accepted)
+
+                case .processStart:
+                    try writeResponse(.success(requestID: request.requestID), to: accepted)
+                    if let processID = request.processID, shouldEmitImmediateExit(for: processID, prefixes: immediateExitPrefixes) {
+                        try writeEvent(.init(event: .processExit, processID: processID, exitCode: 0), to: accepted)
+                    }
+
+                case .processSignal:
+                    try writeResponse(.success(requestID: request.requestID), to: accepted)
+                    if let processID = request.processID, shouldEmitImmediateExit(for: processID, prefixes: exitOnSignalPrefixes) {
+                        try writeEvent(.init(event: .processExit, processID: processID, exitCode: 0), to: accepted)
+                    }
+
+                default:
+                    try writeResponse(.success(requestID: request.requestID), to: accepted)
                 }
-            } catch {
-                let nsError = error as NSError
-                if nsError.domain == NSPOSIXErrorDomain && (nsError.code == Int(ECONNABORTED) || nsError.code == Int(EBADF)) {
-                    return
-                }
-                if nsError.localizedDescription.contains("unexpected EOF") {
-                    return
-                }
-                errorBox.withLock { $0 = error }
             }
+        } catch {
+            let nsError = error as NSError
+            if nsError.domain == NSPOSIXErrorDomain && (nsError.code == Int(ECONNABORTED) || nsError.code == Int(EBADF)) {
+                return
+            }
+            if nsError.localizedDescription.contains("unexpected EOF") {
+                return
+            }
+            errorBox.withLock { $0 = error }
         }
     }
 
@@ -1728,14 +1741,11 @@ private final class RecordingSidecarServer: @unchecked Sendable {
             fd = nil
             return current
         }
-        let clientFDToClose = clientFD.withLock { fd -> Int32? in
-            let current = fd
-            fd = nil
-            return current
-        }
-        if let clientFDToClose, clientFDToClose >= 0 {
-            _ = Darwin.shutdown(clientFDToClose, SHUT_RDWR)
-            Darwin.close(clientFDToClose)
+        clientFDs.withLock { clients in
+            for fd in clients ?? [] {
+                _ = Darwin.shutdown(fd, SHUT_RDWR)
+            }
+            clients = nil
         }
         if let listeningFD {
             _ = Darwin.shutdown(listeningFD, SHUT_RDWR)

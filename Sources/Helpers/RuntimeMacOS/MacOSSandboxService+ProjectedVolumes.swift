@@ -32,12 +32,13 @@ extension MacOSSandboxService {
         }
     }
 
-    private func refreshProjectedVolumes(_ shares: [MacOSGuestMountMapping.HostPathShare]) {
-        try? reconcileProjectedVolumes(shares, failOnError: false)
+    private func refreshProjectedVolumes(_ shares: [MacOSGuestMountMapping.HostPathShare]) async {
+        try? await reconcileProjectedVolumes(shares, failOnError: false)
     }
 
-    func reconcileProjectedVolumes(_ shares: [MacOSGuestMountMapping.HostPathShare], failOnError: Bool) throws {
+    func reconcileProjectedVolumes(_ shares: [MacOSGuestMountMapping.HostPathShare], failOnError: Bool) async throws {
         for share in shares {
+            try Task.checkCancellation()
             do {
                 let source = URL(fileURLWithPath: share.source)
                 let generation = try ProjectedVolumeSnapshot.generation(at: source)
@@ -45,21 +46,25 @@ extension MacOSSandboxService {
                 let snapshot = try ProjectedVolumeSnapshot.capture(at: source)
                 let data = try JSONEncoder().encode(snapshot)
                 let txID = UUID().uuidString
-                try sendFSBegin(.init(txID: txID, op: .projectedVolume, path: share.guestPath))
+                try await sendFSBegin(.init(txID: txID, op: .projectedVolume, path: share.guestPath))
                 do {
                     for offset in stride(from: 0, to: data.count, by: 256 * 1024) {
-                        try sendFSChunk(.init(txID: txID, offset: UInt64(offset), data: data.subdata(in: offset..<min(offset + 256 * 1024, data.count))))
+                        try Task.checkCancellation()
+                        try await sendFSChunk(.init(txID: txID, offset: UInt64(offset), data: data.subdata(in: offset..<min(offset + 256 * 1024, data.count))))
                     }
+                    try Task.checkCancellation()
                     let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                    try sendFSEnd(.init(txID: txID, action: .commit, digest: "sha256:" + digest))
+                    try await sendFSEnd(.init(txID: txID, action: .commit, digest: "sha256:" + digest))
                 } catch {
-                    try? sendFSEnd(.init(txID: txID, action: .abort))
+                    try? await sendFSEnd(.init(txID: txID, action: .abort))
                     throw error
                 }
+                try Task.checkCancellation()
                 projectedVolumeGenerations[share.guestPath] = snapshot.generation
                 projectedVolumeFailures.remove(share.guestPath)
                 writeContainerLog(Data("projected volume updated: \(share.guestPath) generation=\(snapshot.generation)\n".utf8))
             } catch {
+                try Task.checkCancellation()
                 // Keep serving the last complete generation. Log transitions, not every retry; never log payloads.
                 if projectedVolumeFailures.insert(share.guestPath).inserted {
                     writeContainerLog(Data("projected volume update pending: \(share.guestPath)\n".utf8))

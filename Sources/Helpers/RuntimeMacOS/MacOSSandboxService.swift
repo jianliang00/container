@@ -265,6 +265,7 @@ public actor MacOSSandboxService {
     var projectedVolumeGenerations: [String: String] = [:]
     var projectedVolumeFailures: Set<String> = []
     var guestMountsPrepared = false
+    var guestMountPreparation: Task<Void, Error>?
     var readOnlyInjectionsPrepared = false
     private var guestAgentLogCaptureProcessID: String?
 
@@ -294,6 +295,7 @@ public actor MacOSSandboxService {
 
     deinit {
         projectedVolumeTask?.cancel()
+        guestMountPreparation?.cancel()
         for forwarder in socketForwarders {
             forwarder.close()
         }
@@ -592,6 +594,7 @@ extension MacOSSandboxService {
         let stopSignal = try Signal(stopSignalName, from: Signal.platform).rawValue
         projectedVolumeTask?.cancel()
         projectedVolumeTask = nil
+        guestMountPreparation?.cancel()
         projectedVolumeGenerations.removeAll()
         sandboxState = .stopping
         writeContainerLog(Data(("stop requested signal=\(stopSignalName) timeout=\(stopOptions.timeoutInSeconds)\n").utf8))
@@ -1303,6 +1306,9 @@ extension MacOSSandboxService {
             #if arch(arm64)
             stage = "guest_mounts"
             try await prepareGuestMountsIfNeeded(containerConfig: configuration)
+            guard sandboxState == .booted || sandboxState == .running else {
+                throw ContainerizationError(.invalidState, message: "sandbox stopped during guest mount preparation")
+            }
             stage = "readonly_injection"
             try await prepareReadOnlyInjectionsIfNeeded()
             try await prepareWorkloadReadOnlyInjectionsIfNeeded(workloadID: workloadID)
@@ -1354,6 +1360,9 @@ extension MacOSSandboxService {
 
         #if arch(arm64)
         try await prepareGuestMountsIfNeeded(containerConfig: configuration)
+        guard sandboxState == .booted || sandboxState == .running else {
+            throw ContainerizationError(.invalidState, message: "sandbox stopped during guest mount preparation")
+        }
         try await prepareReadOnlyInjectionsIfNeeded()
         try await startSessionViaSidecarProcessStream(&session, containerConfig: configuration)
         writeContainerLog(Data(("startProcess using sidecar process stream path for \(processID)\n").utf8))
@@ -1705,8 +1714,13 @@ extension MacOSSandboxService {
         }
         if record.configuration.executionIdentity?.restoreBinding != nil {
             do {
-                try verifyRestoredWorkloadPayload(record.configuration)
-                var restored = record.configuration
+                try await verifyRestoredWorkloadPayload(record.configuration)
+                guard sandboxState == .booted || sandboxState == .running,
+                    var restored = workloads[workloadID]?.configuration,
+                    restored.executionIdentity == record.configuration.executionIdentity
+                else {
+                    throw ContainerizationError(.invalidState, message: "workload changed during restored payload verification")
+                }
                 restored.injectionState = .injected
                 try updateWorkloadConfiguration(restored)
                 writeContainerLog(
@@ -2592,7 +2606,7 @@ extension MacOSSandboxService {
         )
     }
 
-    private func verifyRestoredWorkloadPayload(_ configuration: WorkloadConfiguration) throws {
+    private func verifyRestoredWorkloadPayload(_ configuration: WorkloadConfiguration) async throws {
         guard let identity = configuration.executionIdentity,
             identity.restoreBinding != nil,
             let metadataPath = configuration.guestMetadataPath,
@@ -2604,7 +2618,7 @@ extension MacOSSandboxService {
             )
         }
 
-        let data = try readGuestFile(path: metadataPath, maximumSize: 1024 * 1024)
+        let data = try await readGuestFile(path: metadataPath, maximumSize: 1024 * 1024)
         let metadata: MacOSWorkloadGuestMetadata
         do {
             metadata = try JSONDecoder().decode(MacOSWorkloadGuestMetadata.self, from: data)
@@ -2626,42 +2640,40 @@ extension MacOSSandboxService {
         }
     }
 
-    private func readGuestFile(path: String, maximumSize: UInt64) throws -> Data {
+    private func readGuestFile(path: String, maximumSize: UInt64) async throws -> Data {
         let txID = "runtime-verify-\(UUID().uuidString)"
-        let metadata = try sendFSReadBegin(.init(txID: txID, path: path))
-        var ended = false
-        defer {
-            if !ended {
-                try? sendFSReadEnd(txID: txID)
-            }
-        }
-        guard metadata.fileType == .file,
-            let size = metadata.size,
-            size <= maximumSize,
-            size <= UInt64(Int.max)
-        else {
-            throw ContainerizationError(
-                .invalidState,
-                message: "restored workload manifest is not a bounded regular file"
-            )
-        }
-
-        var result = Data()
-        result.reserveCapacity(Int(size))
-        var offset: UInt64 = 0
-        while offset < size {
-            let length = Int(min(UInt64(64 * 1024), size - offset))
-            guard let chunk = try sendFSReadChunk(.init(txID: txID, offset: offset, maxLength: length)),
-                !chunk.isEmpty, chunk.count <= length
+        let metadata = try await sendFSReadBegin(.init(txID: txID, path: path))
+        do {
+            guard metadata.fileType == .file,
+                let size = metadata.size,
+                size <= maximumSize,
+                size <= UInt64(Int.max)
             else {
-                throw ContainerizationError(.invalidState, message: "restored workload manifest ended unexpectedly")
+                throw ContainerizationError(
+                    .invalidState,
+                    message: "restored workload manifest is not a bounded regular file"
+                )
             }
-            result.append(chunk)
-            offset += UInt64(chunk.count)
+
+            var result = Data()
+            result.reserveCapacity(Int(size))
+            var offset: UInt64 = 0
+            while offset < size {
+                let length = Int(min(UInt64(64 * 1024), size - offset))
+                guard let chunk = try await sendFSReadChunk(.init(txID: txID, offset: offset, maxLength: length)),
+                    !chunk.isEmpty, chunk.count <= length
+                else {
+                    throw ContainerizationError(.invalidState, message: "restored workload manifest ended unexpectedly")
+                }
+                result.append(chunk)
+                offset += UInt64(chunk.count)
+            }
+            try await sendFSReadEnd(txID: txID)
+            return result
+        } catch {
+            try? await sendFSReadEnd(txID: txID)
+            throw error
         }
-        try sendFSReadEnd(txID: txID)
-        ended = true
-        return result
     }
 
     private func updateWorkloadConfiguration(_ configuration: WorkloadConfiguration) throws {

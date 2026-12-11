@@ -227,6 +227,80 @@ struct SidecarControlServerTests {
     }
 
     @Test
+    func unresponsiveFilesystemBeginDoesNotBlockProcessControlOrClaimEvents() throws {
+        signal(SIGPIPE, SIG_IGN)
+        let filesystem = try makeSocketPair()
+        let process = try makeSocketPair()
+        let connections = LockedValue([UInt32(27_000): filesystem.server, UInt32(27_001): process.server])
+        let socketPath = "/tmp/runtime-macos-sidecar-files-\(UUID().uuidString).sock"
+        let server = makeServer(
+            socketPath: socketPath,
+            processConnectionFactory: { port in
+                guard let fd = connections.withLock({ $0.removeValue(forKey: port) }) else {
+                    throw POSIXError(.ENOTCONN)
+                }
+                return fd
+            },
+            filesystemRequestTimeoutSeconds: 3
+        )
+        try server._testSetVMLifecycleRunning()
+        try server.start()
+        defer {
+            server.stop()
+            for fd in connections.withLock({ Array($0.values) }) { closeIfValid(fd) }
+            closeIfValid(filesystem.peer)
+            closeIfValid(process.peer)
+        }
+        try writeGuestReady(fd: filesystem.peer)
+        try writeGuestReady(fd: process.peer)
+
+        let filesystemFD = try MacOSSidecarSocketIO.connectUnixSocket(path: socketPath)
+        defer { closeIfValid(filesystemFD) }
+        try writeRequest(
+            .init(method: .fsBegin, port: 27_000, fsBegin: .init(txID: "stalled", op: .writeFile, path: "/tmp/stalled")),
+            to: filesystemFD
+        )
+        let fileBegin = try MacOSSidecarSocketIO.readJSONFrame(SidecarGuestAgentFrame.self, fd: filesystem.peer, timeoutMilliseconds: 1_000)
+        #expect(fileBegin.type == .fsBegin)
+        #expect(!server._testHasEventClient())
+
+        let runtimeFD = try MacOSSidecarSocketIO.connectUnixSocket(path: socketPath)
+        defer { closeIfValid(runtimeFD) }
+        _ = try subscribeDurableEvents(fd: runtimeFD, requestID: "subscribe-during-fs")
+        try writeRequest(
+            .init(
+                method: .vmPrepareFilesystemCheckpoint,
+                protocolVersion: MacOSSidecarProtocolVersion.current,
+                data: JSONEncoder().encode(MacOSFilesystemCheckpointRequest(checkpointID: "file-pending"))
+            ),
+            to: runtimeFD
+        )
+        #expect(try responseFrame(fd: runtimeFD).error?.code == "checkpointTransientSessionActive")
+
+        let processID = "exec-during-fs"
+        try writeRequest(.init(method: .processStart, port: 27_001, processID: processID, exec: .init(executable: "/bin/true")), to: runtimeFD)
+        let exec = try MacOSSidecarSocketIO.readJSONFrame(SidecarGuestAgentFrame.self, fd: process.peer, timeoutMilliseconds: 1_000)
+        #expect(exec.type == .exec)
+        try MacOSSidecarSocketIO.writeJSONFrame(SidecarGuestAgentFrame.ack(id: processID), fd: process.peer)
+        #expect(try responseFrame(fd: runtimeFD).ok)
+
+        try writeRequest(.init(method: .processSignal, processID: processID, signal: SIGTERM), to: runtimeFD)
+        let signalFrame = try MacOSSidecarSocketIO.readJSONFrame(SidecarGuestAgentFrame.self, fd: process.peer, timeoutMilliseconds: 1_000)
+        #expect(signalFrame.type == .signal)
+        #expect(signalFrame.signal == SIGTERM)
+        #expect(try responseFrame(fd: runtimeFD).ok)
+        try MacOSSidecarSocketIO.writeJSONFrame(SidecarGuestAgentFrame(type: .exit, id: processID, exitCode: 0), fd: process.peer)
+        #expect(try eventFrame(fd: runtimeFD).processID == processID)
+
+        let failure = try responseFrame(fd: filesystemFD, timeoutMilliseconds: 4_000)
+        #expect(failure.error?.code == "timeout")
+        #expect(failure.error?.message.contains("completion is unknown") == true)
+        #expect(!server._testHasFSSession(txID: "stalled"))
+        try expectEOF(fd: filesystem.peer)
+        #expect(server._testHasEventClient())
+    }
+
+    @Test
     func legacyRuntimeRequestClaimsOnlyAnUnownedEventSubscription() throws {
         signal(SIGPIPE, SIG_IGN)
         let socketPath = "/tmp/runtime-macos-sidecar-legacy-events-\(UUID().uuidString).sock"
@@ -2937,7 +3011,8 @@ private func makeServer(
     processConnectionFactory: (@Sendable (UInt32) throws -> Int32)? = nil,
     processReconnectDelayMicroseconds: useconds_t = 100_000,
     maximumBufferedEventCount: Int = 256,
-    controlWriteTimeoutMilliseconds: Int32 = 1_000
+    controlWriteTimeoutMilliseconds: Int32 = 1_000,
+    filesystemRequestTimeoutSeconds: TimeInterval = 8
 ) -> SidecarControlServer {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("RuntimeMacOSSidecarTests-\(UUID().uuidString)")
     let service = MacOSSidecarService(rootURL: root, log: Logger(label: "RuntimeMacOSSidecarTests"))
@@ -2948,7 +3023,8 @@ private func makeServer(
         processConnectionFactory: processConnectionFactory,
         processReconnectDelayMicroseconds: processReconnectDelayMicroseconds,
         maximumBufferedEventCount: maximumBufferedEventCount,
-        controlWriteTimeoutMilliseconds: controlWriteTimeoutMilliseconds
+        controlWriteTimeoutMilliseconds: controlWriteTimeoutMilliseconds,
+        filesystemRequestTimeoutSeconds: filesystemRequestTimeoutSeconds
     )
 }
 

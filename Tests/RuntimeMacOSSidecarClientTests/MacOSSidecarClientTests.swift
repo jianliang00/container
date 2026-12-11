@@ -1024,10 +1024,6 @@ struct MacOSSidecarClientTests {
         defer { server.stop() }
 
         server.start { clientFD in
-            let bootstrap = try readRequest(from: clientFD)
-            #expect(bootstrap.method == .vmBootstrapStart)
-            try writeResponse(.success(requestID: bootstrap.requestID), to: clientFD)
-
             let begin = try readRequest(from: clientFD)
             #expect(begin.method == .fsBegin)
             #expect(begin.port == 27000)
@@ -1055,7 +1051,6 @@ struct MacOSSidecarClientTests {
         let client = MacOSSidecarClient(socketPath: socketPath, log: Logger(label: "MacOSSidecarClientTests"))
         defer { client.closeControlConnection() }
 
-        try client.bootstrapStart(socketConnectRetries: 3)
         try client.fsBegin(
             port: 27000,
             request: .init(
@@ -1123,8 +1118,8 @@ struct MacOSSidecarClientTests {
             #expect(bootstrap.method == .vmBootstrapStart)
             try writeResponse(.success(requestID: bootstrap.requestID), to: clientFD)
 
-            let begin = try readRequest(from: clientFD)
-            #expect(begin.method == .fsBegin)
+            let showGUI = try readRequest(from: clientFD)
+            #expect(showGUI.method == .vmShowGUI)
             _ = Darwin.shutdown(clientFD, SHUT_RDWR)
         }
 
@@ -1139,17 +1134,8 @@ struct MacOSSidecarClientTests {
         try client.bootstrapStart(socketConnectRetries: 3)
 
         do {
-            try client.fsBegin(
-                port: 27000,
-                request: .init(
-                    txID: "tx-eof",
-                    op: .writeFile,
-                    path: "/tmp/eof.txt",
-                    inlineData: Data("payload".utf8),
-                    autoCommit: true
-                )
-            )
-            Issue.record("expected fsBegin to fail when the sidecar closes the control socket")
+            try client.showGUI()
+            Issue.record("expected showGUI to fail when the sidecar closes the control socket")
         } catch let error as ContainerizationError {
             #expect(error.code == .internalError)
             #expect(error.message.contains("sidecar control connection closed"))
@@ -1171,8 +1157,8 @@ struct MacOSSidecarClientTests {
             #expect(bootstrap.method == .vmBootstrapStart)
             try writeResponse(.success(requestID: bootstrap.requestID), to: clientFD)
 
-            let begin = try readRequest(from: clientFD)
-            #expect(begin.method == .fsBegin)
+            let showGUI = try readRequest(from: clientFD)
+            #expect(showGUI.method == .vmShowGUI)
             usleep(300_000)
         }
 
@@ -1189,20 +1175,11 @@ struct MacOSSidecarClientTests {
         try client.bootstrapStart(socketConnectRetries: 3)
 
         do {
-            try client.fsBegin(
-                port: 27000,
-                request: .init(
-                    txID: "tx-timeout",
-                    op: .writeFile,
-                    path: "/tmp/timeout.txt",
-                    inlineData: Data("payload".utf8),
-                    autoCommit: true
-                )
-            )
-            Issue.record("expected fsBegin to time out when the sidecar stops responding")
+            try client.showGUI()
+            Issue.record("expected showGUI to time out when the sidecar stops responding")
         } catch let error as ContainerizationError {
             #expect(error.code == .timeout)
-            #expect(error.message.contains("fs.begin"))
+            #expect(error.message.contains("vm.showGUI"))
         }
 
         try server.waitForCompletion()
@@ -1221,8 +1198,8 @@ struct MacOSSidecarClientTests {
             usleep(250_000)
             try writeResponse(.success(requestID: bootstrap.requestID), to: clientFD)
 
-            let begin = try readRequest(from: clientFD)
-            #expect(begin.method == .fsBegin)
+            let showGUI = try readRequest(from: clientFD)
+            #expect(showGUI.method == .vmShowGUI)
             usleep(250_000)
         }
 
@@ -1237,22 +1214,89 @@ struct MacOSSidecarClientTests {
         try client.bootstrapStart(socketConnectRetries: 3)
 
         do {
-            try client.fsBegin(
-                port: 27000,
-                request: .init(
-                    txID: "tx-bootstrap-timeout",
-                    op: .writeFile,
-                    path: "/tmp/bootstrap-timeout.txt",
-                    inlineData: Data("payload".utf8),
-                    autoCommit: true
-                )
-            )
-            Issue.record("expected fsBegin to keep using the default request timeout")
+            try client.showGUI()
+            Issue.record("expected showGUI to keep using the default request timeout")
         } catch let error as ContainerizationError {
             #expect(error.code == .timeout)
-            #expect(error.message.contains("fs.begin"))
+            #expect(error.message.contains("vm.showGUI"))
         }
 
+        try server.waitForCompletion()
+    }
+
+    @Test
+    func filesystemTimeoutDoesNotResetTheProcessEventConnection() async throws {
+        let socketPath = try makeTemporarySocketPath()
+        let server = try FakeConcurrentUnixSidecarTestServer(socketPath: socketPath)
+        defer { server.stop() }
+
+        let fileCommitReceived = DispatchSemaphore(value: 0)
+        let fileConnectionClosed = DispatchSemaphore(value: 0)
+        let releaseControl = DispatchSemaphore(value: 0)
+        defer { releaseControl.signal() }
+        server.start(connectionCount: 3) { index, clientFD in
+            switch index {
+            case 0:
+                try acknowledgeEventSubscription(from: clientFD)
+                for method in [MacOSSidecarMethod.vmBootstrapStart, .processStart, .processSignal, .processStart] {
+                    let request = try readRequest(from: clientFD)
+                    #expect(request.method == method)
+                    try writeResponse(.success(requestID: request.requestID), to: clientFD)
+                }
+                try writeEvent(.init(event: .processExit, processID: "next-command", exitCode: 0), to: clientFD)
+                #expect(releaseControl.wait(timeout: .now() + 3) == .success)
+            case 1:
+                let begin = try readRequest(from: clientFD)
+                #expect(begin.method == .fsBegin)
+                try writeResponse(.success(requestID: begin.requestID), to: clientFD)
+                let commit = try readRequest(from: clientFD)
+                #expect(commit.method == .fsEnd)
+                #expect(commit.fsEnd?.action == .commit)
+                fileCommitReceived.signal()
+                var received: UInt8 = 0
+                #expect(Darwin.read(clientFD, &received, 1) == 0)
+                fileConnectionClosed.signal()
+            default:
+                let begin = try readRequest(from: clientFD)
+                #expect(begin.method == .fsBegin)
+                #expect(begin.fsBegin?.txID == "fresh-transaction")
+                try writeResponse(.success(requestID: begin.requestID), to: clientFD)
+            }
+        }
+
+        let client = MacOSSidecarClient(socketPath: socketPath, log: Logger(label: "MacOSSidecarClientTests"), requestTimeoutSeconds: 0.5)
+        defer { client.closeControlConnection() }
+        let disconnects = LockedValue(0)
+        let receivedEvent = LockedValue<MacOSSidecarEvent?>(nil)
+        let eventReady = DispatchSemaphore(value: 0)
+        client.setDisconnectHandler { _ in disconnects.withLock { $0 += 1 } }
+        client.setEventHandler { event in
+            receivedEvent.withLock { $0 = event }
+            eventReady.signal()
+        }
+        try client.bootstrapStart(socketConnectRetries: 3)
+        try client.fsBegin(port: 27000, request: .init(txID: "stalled", op: .writeFile, path: "/tmp/stalled"))
+        async let commit: Void = client.performFilesystem {
+            try client.fsEnd(request: .init(txID: "stalled", action: .commit))
+        }
+        #expect(await waitForTestSignal(fileCommitReceived))
+
+        try client.processStart(port: 27000, processID: "first-command", request: .init(executable: "/bin/true"))
+        try client.processSignal(processID: "first-command", signal: SIGTERM)
+        do {
+            try await commit
+            Issue.record("expected the guest file commit to time out")
+        } catch let error as ContainerizationError {
+            #expect(error.code == .timeout)
+            #expect(error.message.contains("fs.end"))
+        }
+        #expect(await waitForTestSignal(fileConnectionClosed))
+        try client.fsBegin(port: 27000, request: .init(txID: "fresh-transaction", op: .writeFile, path: "/tmp/fresh"))
+        try client.processStart(port: 27000, processID: "next-command", request: .init(executable: "/bin/true"))
+        #expect(await waitForTestSignal(eventReady))
+        #expect(receivedEvent.withLock { $0?.processID } == "next-command")
+        #expect(disconnects.withLock { $0 } == 0)
+        releaseControl.signal()
         try server.waitForCompletion()
     }
 
@@ -1566,6 +1610,14 @@ private func writeCapabilities(state: MacOSVMRuntimeState, requestID: String, to
 
 private func writeEvent(_ event: MacOSSidecarEvent, to fd: Int32) throws {
     try MacOSSidecarSocketIO.writeJSONFrame(MacOSSidecarEnvelope.event(event), fd: fd)
+}
+
+private func waitForTestSignal(_ semaphore: DispatchSemaphore) async -> Bool {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global().async {
+            continuation.resume(returning: semaphore.wait(timeout: .now() + 2) == .success)
+        }
+    }
 }
 
 private func makeTemporarySocketPath() throws -> String {

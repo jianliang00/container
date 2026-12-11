@@ -25,7 +25,19 @@ extension MacOSSandboxService {
         guard !guestMountsPrepared else {
             return
         }
+        if let guestMountPreparation {
+            try await guestMountPreparation.value
+            return
+        }
+        let preparation = Task {
+            try await self.prepareGuestMounts(containerConfig: containerConfig)
+        }
+        guestMountPreparation = preparation
+        defer { guestMountPreparation = nil }
+        try await preparation.value
+    }
 
+    private func prepareGuestMounts(containerConfig: ContainerConfiguration) async throws {
         var shares: [MacOSGuestMountMapping.HostPathShare]
         do {
             shares = try MacOSGuestMountMapping.hostPathShares(from: containerConfig.mounts)
@@ -34,7 +46,8 @@ extension MacOSSandboxService {
         }
 
         let projections = shares.filter { $0.projectsIntoGuestDisk }
-        try reconcileProjectedVolumes(projections, failOnError: true)
+        try await reconcileProjectedVolumes(projections, failOnError: true)
+        try Task.checkCancellation()
         startProjectedVolumeUpdates(projections)
         shares.removeAll { $0.projectsIntoGuestDisk }
 
@@ -72,6 +85,7 @@ extension MacOSSandboxService {
         do {
             try await startSessionViaSidecarProcessStream(&session, containerConfig: containerConfig)
             let status = try await waitForProcess(processID, timeout: 30)
+            try Task.checkCancellation()
             guard status.exitCode == 0 else {
                 let detail =
                     sessions[processID]?.lastAgentError ?? sessions[processID]?.lastStderr ?? "bootstrap script exited with status \(status.exitCode)"

@@ -2652,6 +2652,8 @@ final class SidecarControlServer: @unchecked Sendable {
     private let eventClientLock = NSLock()
     private let processLock = NSLock()
     private let checkpointAdmissionLock = NSLock()
+    private let filesystemRequestTimeoutSeconds: TimeInterval
+    private var pendingFilesystemBegins = 0
     private let processReconnectQueue = DispatchQueue(
         label: "container.runtime.macos.sidecar.process-reconnect",
         qos: .userInitiated,
@@ -2683,7 +2685,8 @@ final class SidecarControlServer: @unchecked Sendable {
         maximumBufferedEventBytes: Int = 16 * 1024 * 1024,
         processOutputBufferCapacity: Int = 4 * 1024 * 1024,
         processOutputDrainTimeout: TimeInterval = 2,
-        controlWriteTimeoutMilliseconds: Int32 = 1_000
+        controlWriteTimeoutMilliseconds: Int32 = 1_000,
+        filesystemRequestTimeoutSeconds: TimeInterval = 8
     ) {
         self.socketPath = socketPath
         self.service = service
@@ -2692,6 +2695,7 @@ final class SidecarControlServer: @unchecked Sendable {
         self.processReconnectDelayMicroseconds = processReconnectDelayMicroseconds
         self.processOutputBufferCapacity = max(processOutputBufferCapacity, 1)
         self.processOutputDrainTimeout = max(processOutputDrainTimeout, 0)
+        self.filesystemRequestTimeoutSeconds = filesystemRequestTimeoutSeconds
         self.eventDelivery = SidecarEventDeliveryBuffer(
             log: log,
             maximumEventCount: maximumBufferedEventCount,
@@ -3411,10 +3415,14 @@ final class SidecarControlServer: @unchecked Sendable {
         Darwin.close(session.fd)
     }
 
-    private func sendFrame(_ frame: SidecarGuestAgentFrame, to session: FSReadSession) throws {
+    private func exchangeFilesystemFrame(_ frame: SidecarGuestAgentFrame, with session: FSReadSession) throws -> Data? {
         session.writeLock.lock()
         defer { session.writeLock.unlock() }
-        try MacOSSidecarSocketIO.writeJSONFrame(frame, fd: session.fd)
+        let fd = try duplicateFilesystemDescriptor(session.fd, stateLock: session.stateLock, isClosed: { session.closed })
+        defer { Darwin.close(fd) }
+        return try exchangeFilesystemFrame(
+            frame, fd: fd, txID: session.txID, deadline: sidecarReadDeadline(timeoutSeconds: filesystemRequestTimeoutSeconds)
+        )
     }
 
     func _testRegisterFSSession(
@@ -3637,10 +3645,25 @@ final class SidecarControlServer: @unchecked Sendable {
         try session.send(frame)
     }
 
-    private func sendFrame(_ frame: SidecarGuestAgentFrame, to session: FSTransferSession) throws {
+    private func exchangeFilesystemFrame(_ frame: SidecarGuestAgentFrame, with session: FSTransferSession) throws {
         session.writeLock.lock()
         defer { session.writeLock.unlock() }
-        try MacOSSidecarSocketIO.writeJSONFrame(frame, fd: session.fd)
+        let fd = try duplicateFilesystemDescriptor(session.fd, stateLock: session.stateLock, isClosed: { session.closed })
+        defer { Darwin.close(fd) }
+        _ = try exchangeFilesystemFrame(
+            frame, fd: fd, txID: session.txID, deadline: sidecarReadDeadline(timeoutSeconds: filesystemRequestTimeoutSeconds)
+        )
+    }
+
+    private func duplicateFilesystemDescriptor(_ fd: Int32, stateLock: NSLock, isClosed: () -> Bool) throws -> Int32 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !isClosed() else {
+            throw ContainerizationError(.interrupted, message: "guest filesystem session closed")
+        }
+        let duplicate = Darwin.fcntl(fd, F_DUPFD_CLOEXEC, 0)
+        guard duplicate >= 0 else { throw makePOSIXError(errno) }
+        return duplicate
     }
 
     private func sendProcessControlFrame(processID: String, build: (ProcessStreamSession) -> SidecarGuestAgentFrame) throws {
@@ -3656,9 +3679,9 @@ final class SidecarControlServer: @unchecked Sendable {
     }
 
     private func startFSTransfer(port: UInt32, clientFD: Int32, payload: MacOSSidecarFSBeginRequestPayload) throws {
-        checkpointAdmissionLock.lock()
-        defer { checkpointAdmissionLock.unlock() }
-        try ensureCheckpointAllowsNewSession()
+        try beginFilesystemAdmission()
+        defer { endFilesystemAdmission() }
+        let deadline = sidecarReadDeadline(timeoutSeconds: filesystemRequestTimeoutSeconds)
 
         logFS(
             "begin",
@@ -3673,17 +3696,14 @@ final class SidecarControlServer: @unchecked Sendable {
                 "digest": payload.digest ?? "-",
             ]
         )
-        let fd = try syncValue {
-            try await self.service.connectVsock(port: port)
-        }
+        let fd = try connectGuestStream(port: port)
 
         do {
             let capabilities = try waitForGuestAgentReadyWithTimeout(fd: fd, timeoutSeconds: 3)
             if payload.op == .projectedVolume, !capabilities.contains("projectedVolumeV1") {
                 throw ContainerizationError(.unsupported, message: "guest agent does not support projected volumes; use the sandbox paired with this node package")
             }
-            try MacOSSidecarSocketIO.writeJSONFrame(SidecarGuestAgentFrame.fsBegin(payload), fd: fd)
-            try waitForFSAck(fd: fd, expectedID: payload.txID)
+            _ = try exchangeFilesystemFrame(.fsBegin(payload), fd: fd, txID: payload.txID, deadline: deadline)
 
             if payload.autoCommit {
                 logFS("auto-commit completed", txID: payload.txID, op: payload.op, path: payload.path)
@@ -3726,8 +3746,7 @@ final class SidecarControlServer: @unchecked Sendable {
                     "bytes": "\(payload.data.count)",
                 ]
             )
-            try sendFrame(.fsChunk(payload), to: session)
-            try waitForFSAck(fd: session.fd, expectedID: payload.txID)
+            try exchangeFilesystemFrame(.fsChunk(payload), with: session)
         } catch {
             logFS("chunk failed", session: session, extra: ["error": "\(error)"])
             closeFSSession(session, reason: "chunk failed")
@@ -3750,16 +3769,15 @@ final class SidecarControlServer: @unchecked Sendable {
                 "digest": payload.digest ?? "-",
             ]
         )
-        try sendFrame(.fsEnd(payload), to: session)
-        try waitForFSAck(fd: session.fd, expectedID: payload.txID)
+        try exchangeFilesystemFrame(.fsEnd(payload), with: session)
     }
 
     // MARK: - Read direction operations
 
     private func startFSRead(port: UInt32, clientFD: Int32, payload: MacOSSidecarFSReadBeginRequestPayload) throws -> MacOSSidecarFSReadBeginResponsePayload {
-        checkpointAdmissionLock.lock()
-        defer { checkpointAdmissionLock.unlock() }
-        try ensureCheckpointAllowsNewSession()
+        try beginFilesystemAdmission()
+        defer { endFilesystemAdmission() }
+        let deadline = sidecarReadDeadline(timeoutSeconds: filesystemRequestTimeoutSeconds)
 
         log.info(
             "filesystem read begin",
@@ -3770,14 +3788,11 @@ final class SidecarControlServer: @unchecked Sendable {
                 "owner_client_fd": "\(clientFD)",
             ]
         )
-        let fd = try syncValue {
-            try await self.service.connectVsock(port: port)
-        }
+        let fd = try connectGuestStream(port: port)
 
         do {
             _ = try waitForGuestAgentReadyWithTimeout(fd: fd, timeoutSeconds: 3)
-            try MacOSSidecarSocketIO.writeJSONFrame(SidecarGuestAgentFrame.fsReadBegin(payload), fd: fd)
-            let responseData = try waitForFSAckWithData(fd: fd, expectedID: payload.txID)
+            let responseData = try exchangeFilesystemFrame(.fsReadBegin(payload), fd: fd, txID: payload.txID, deadline: deadline)
             guard let responseData else {
                 throw ContainerizationError(.internalError, message: "filesystem read begin ack missing response data for \(payload.txID)")
             }
@@ -3811,8 +3826,7 @@ final class SidecarControlServer: @unchecked Sendable {
                     "max_length": "\(payload.maxLength)",
                 ]
             )
-            try sendFrame(.fsReadChunk(payload), to: session)
-            return try waitForFSAckWithData(fd: session.fd, expectedID: payload.txID)
+            return try exchangeFilesystemFrame(.fsReadChunk(payload), with: session)
         } catch {
             log.error("filesystem read chunk failed", metadata: ["tx_id": "\(payload.txID)", "error": "\(error)"])
             closeFSReadSession(session, reason: "chunk read failed")
@@ -3822,24 +3836,23 @@ final class SidecarControlServer: @unchecked Sendable {
     }
 
     private func finishFSRead(txID: String) throws {
-        guard let session = removeFSReadSession(txID) else {
+        guard let session = try? fsReadSession(for: txID) else {
             // Session may have already been closed; not an error
             log.info("filesystem read end: session not found (may be already closed)", metadata: ["tx_id": "\(txID)"])
             return
         }
         defer {
             closeFSReadSession(session, reason: "read finished")
+            _ = removeFSReadSession(txID)
         }
         log.info("filesystem read end", metadata: ["tx_id": "\(txID)", "path": "\(session.path)"])
-        try sendFrame(.fsReadEnd(txID: txID), to: session)
-        try waitForFSAck(fd: session.fd, expectedID: txID)
+        _ = try exchangeFilesystemFrame(.fsReadEnd(txID: txID), with: session)
     }
 
     private func listDir(port: UInt32, path: String, txID: String) throws -> [MacOSSidecarFSListDirEntry] {
         log.info("filesystem listdir", metadata: ["tx_id": "\(txID)", "path": "\(path)", "port": "\(port)"])
-        let fd = try syncValue {
-            try await self.service.connectVsock(port: port)
-        }
+        let deadline = sidecarReadDeadline(timeoutSeconds: filesystemRequestTimeoutSeconds)
+        let fd = try connectGuestStream(port: port)
         defer {
             _ = Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
@@ -3847,8 +3860,7 @@ final class SidecarControlServer: @unchecked Sendable {
 
         do {
             _ = try waitForGuestAgentReadyWithTimeout(fd: fd, timeoutSeconds: 3)
-            try MacOSSidecarSocketIO.writeJSONFrame(SidecarGuestAgentFrame.fsListDir(txID: txID, path: path), fd: fd)
-            let responseData = try waitForFSAckWithData(fd: fd, expectedID: txID)
+            let responseData = try exchangeFilesystemFrame(.fsListDir(txID: txID, path: path), fd: fd, txID: txID, deadline: deadline)
             guard let responseData else {
                 throw ContainerizationError(.internalError, message: "filesystem listdir ack missing response data for \(txID)")
             }
@@ -4164,7 +4176,7 @@ final class SidecarControlServer: @unchecked Sendable {
         }
     }
 
-    private func connectProcessStream(port: UInt32) throws -> Int32 {
+    private func connectGuestStream(port: UInt32) throws -> Int32 {
         try syncValue {
             try await self.openProcessStream(port: port, timeoutSeconds: 3)
         }
@@ -4222,7 +4234,7 @@ final class SidecarControlServer: @unchecked Sendable {
     }
 
     private func queryDurableProcess(port: UInt32, executionID: String) throws -> MacOSGuestProcessStatusPayload {
-        let fd = try connectProcessStream(port: port)
+        let fd = try connectGuestStream(port: port)
         defer {
             _ = Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
@@ -4304,7 +4316,7 @@ final class SidecarControlServer: @unchecked Sendable {
             try matchingExisting.prepareForDelete(identity)
         }
 
-        let fd = try connectProcessStream(port: port)
+        let fd = try connectGuestStream(port: port)
         defer {
             _ = Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
@@ -4438,7 +4450,7 @@ final class SidecarControlServer: @unchecked Sendable {
 
             var fd: Int32 = -1
             do {
-                fd = try connectProcessStream(port: session.port)
+                fd = try connectGuestStream(port: session.port)
                 let capabilities = try waitForGuestAgentReadyWithTimeout(fd: fd, timeoutSeconds: 3)
                 guard capabilities.contains(MacOSGuestProcessProtocol.durableProcessV1) else {
                     throw ContainerizationError(
@@ -5003,69 +5015,40 @@ final class SidecarControlServer: @unchecked Sendable {
         }
     }
 
-    private func waitForFSAck(fd: Int32, expectedID: String) throws {
-        while true {
-            let frame = try MacOSSidecarSocketIO.readJSONFrame(SidecarGuestAgentFrame.self, fd: fd)
-            switch frame.type {
-            case .ack:
-                guard frame.id == expectedID else {
+    private func exchangeFilesystemFrame(_ request: SidecarGuestAgentFrame, fd: Int32, txID: String, deadline: UInt64) throws -> Data? {
+        do {
+            try MacOSSidecarSocketIO.writeJSONFrame(
+                request, fd: fd, timeoutMilliseconds: try sidecarRemainingReadMilliseconds(until: deadline)
+            )
+            while true {
+                let frame = try MacOSSidecarSocketIO.readJSONFrame(
+                    SidecarGuestAgentFrame.self, fd: fd, timeoutMilliseconds: try sidecarRemainingReadMilliseconds(until: deadline)
+                )
+                switch frame.type {
+                case .ack:
+                    guard frame.id == txID else {
+                        throw ContainerizationError(
+                            .internalError,
+                            message: "filesystem ack transaction ID mismatch (expected=\(txID) actual=\(frame.id ?? "nil"))"
+                        )
+                    }
+                    return frame.data
+                case .error:
                     throw ContainerizationError(
                         .internalError,
-                        message: "filesystem ack transaction ID mismatch (expected=\(expectedID) actual=\(frame.id ?? "nil"))"
+                        message: "guest-agent filesystem error for transaction \(txID): \(frame.message ?? "unknown error")"
                     )
-                }
-                return
-            case .error:
-                throw ContainerizationError(
-                    .internalError,
-                    message: "guest-agent filesystem error for transaction \(expectedID): \(frame.message ?? "unknown error")"
-                )
-            case .exit:
-                throw ContainerizationError(
-                    .internalError,
-                    message: "guest-agent filesystem stream exited for transaction \(expectedID) (code=\(frame.exitCode ?? 1))"
-                )
-            case .ready, .stdout, .stderr, .networkResult, .clockResult, .filesystemSyncResult:
-                continue
-            case .exec, .processInspect, .processAttach, .processEventAck, .processStop, .processDelete, .stdin, .signal, .resize,
-                .close, .networkConfigure, .clockSync, .filesystemSync, .fsBegin, .fsChunk, .fsEnd, .fsReadBegin, .fsReadChunk, .fsReadEnd,
-                .fsListDir:
-                continue
-            }
-        }
-    }
-
-    /// Like waitForFSAck but also returns the data payload from the ack frame.
-    /// Returns nil data if the ack frame has no data (e.g. EOF for fsReadChunk).
-    private func waitForFSAckWithData(fd: Int32, expectedID: String) throws -> Data? {
-        while true {
-            let frame = try MacOSSidecarSocketIO.readJSONFrame(SidecarGuestAgentFrame.self, fd: fd)
-            switch frame.type {
-            case .ack:
-                guard frame.id == expectedID else {
+                case .exit:
                     throw ContainerizationError(
                         .internalError,
-                        message: "filesystem ack transaction ID mismatch (expected=\(expectedID) actual=\(frame.id ?? "nil"))"
+                        message: "guest-agent filesystem stream exited for transaction \(txID) (code=\(frame.exitCode ?? 1))"
                     )
+                default:
+                    continue
                 }
-                return frame.data
-            case .error:
-                throw ContainerizationError(
-                    .internalError,
-                    message: "guest-agent filesystem error for transaction \(expectedID): \(frame.message ?? "unknown error")"
-                )
-            case .exit:
-                throw ContainerizationError(
-                    .internalError,
-                    message: "guest-agent filesystem stream exited for transaction \(expectedID) (code=\(frame.exitCode ?? 1))"
-                )
-            case .ready, .stdout, .stderr, .networkResult, .clockResult, .filesystemSyncResult:
-                continue
-            case .exec, .processInspect, .processAttach, .processEventAck, .processStop, .processDelete, .stdin, .signal, .resize,
-                .close, .networkConfigure, .clockSync, .filesystemSync, .fsBegin, .fsChunk, .fsEnd, .fsReadBegin, .fsReadChunk, .fsReadEnd,
-                .fsListDir:
-                continue
             }
+        } catch  where isSidecarReadTimeout(error) {
+            throw ContainerizationError(.timeout, message: "guest filesystem request \(request.type.rawValue) for \(txID) timed out; completion is unknown")
         }
     }
 
@@ -5168,6 +5151,19 @@ final class SidecarControlServer: @unchecked Sendable {
         }
     }
 
+    private func beginFilesystemAdmission() throws {
+        checkpointAdmissionLock.lock()
+        defer { checkpointAdmissionLock.unlock() }
+        try ensureCheckpointAllowsNewSession()
+        pendingFilesystemBegins += 1
+    }
+
+    private func endFilesystemAdmission() {
+        checkpointAdmissionLock.lock()
+        pendingFilesystemBegins -= 1
+        checkpointAdmissionLock.unlock()
+    }
+
     private func replayPreparedCheckpoint(
         checkpointID: String,
         persistenceID: String,
@@ -5212,7 +5208,7 @@ final class SidecarControlServer: @unchecked Sendable {
             fsReadLock.lock()
             let reading = !fsReadSessions.isEmpty
             fsReadLock.unlock()
-            guard !writing, !reading else {
+            guard pendingFilesystemBegins == 0, !writing, !reading else {
                 throw SidecarRPCError(code: "checkpointTransientSessionActive", message: "filesystem transfer must finish before checkpoint preparation")
             }
             return try syncValue { try await self.service.reserveFilesystemCheckpoint(payload) }
@@ -5274,7 +5270,7 @@ final class SidecarControlServer: @unchecked Sendable {
         fsReadLock.lock()
         let hasFSReadSessions = !fsReadSessions.isEmpty
         fsReadLock.unlock()
-        guard !hasFSSessions, !hasFSReadSessions else {
+        guard pendingFilesystemBegins == 0, !hasFSSessions, !hasFSReadSessions else {
             throw SidecarRPCError(
                 code: "checkpointTransientSessionActive",
                 message: "filesystem transfer is active during checkpoint preparation"
@@ -6057,12 +6053,11 @@ final class SidecarControlServer: @unchecked Sendable {
 extension MacOSSidecarMethod {
     fileprivate var claimsLegacyEventSubscription: Bool {
         switch self {
-        case .vmBootstrapStart, .vmShowGUI, .processStart, .processStdin, .processSignal, .processResize,
-            .processClose, .fsBegin, .fsChunk, .fsEnd, .fsReadBegin, .fsReadChunk, .fsReadEnd, .fsListDir:
+        case .vmBootstrapStart, .vmShowGUI, .processStart, .processStdin, .processSignal, .processResize, .processClose:
             true
         case .eventsSubscribe, .eventsAcknowledge, .vmConnectVsock, .processInspect, .processDelete, .vmCapabilities, .vmPause, .vmResume, .vmSaveMachineState,
             .vmRestoreMachineState, .vmDeleteMachineState, .vmCompatibilityDescription, .vmPrepareCheckpoint, .vmPrepareFilesystemCheckpoint, .vmFinishFilesystemCheckpoint,
-            .vmSealNativeDisk,
+            .vmSealNativeDisk, .fsBegin, .fsChunk, .fsEnd, .fsReadBegin, .fsReadChunk, .fsReadEnd, .fsListDir,
             .vmMachineStateReceipt, .vmAbortCheckpoint, .vmStorageAttachments, .fsSync, .vmStop, .sidecarQuit, .unknown:
             false
         }

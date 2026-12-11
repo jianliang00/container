@@ -133,10 +133,7 @@ struct FlannelKubernetesClientTests {
         #expect(annotations["network.example.com/flannel-public-ipv6"] == nil)
         #expect(annotations["network.example.com/flannel-backend-v6-data"] == nil)
 
-        let backendDataString = try #require(annotations["network.example.com/flannel-backend-data"] as? String)
-        let backendData = try JSONDecoder().decode(FlannelBackendLeaseData.self, from: Data(backendDataString.utf8))
-        #expect(backendData.vni == 4096)
-        #expect(backendData.vtepMAC == "02:aa:bb:cc:dd:ee")
+        #expect(annotations["network.example.com/flannel-backend-data"] as? String == #"{"VNI":4096,"VtepMAC":"02:aa:bb:cc:dd:ee"}"#)
     }
 
     @Test
@@ -151,15 +148,8 @@ struct FlannelKubernetesClientTests {
         )
 
         #expect(patch.values["network.example.com/flannel-public-ipv6"] == "fd31::9")
-        let backendV6DataString = try #require(
-            patch.values["network.example.com/flannel-backend-v6-data"]
-        )
-        let backendV6Data = try JSONDecoder().decode(
-            FlannelBackendLeaseData.self,
-            from: Data(backendV6DataString.utf8)
-        )
-        #expect(backendV6Data.vni == 4096)
-        #expect(backendV6Data.vtepMAC == "02:aa:bb:cc:dd:ff")
+        #expect(patch.values["network.example.com/flannel-backend-data"] == #"{"VNI":4096,"VtepMAC":"02:aa:bb:cc:dd:ee"}"#)
+        #expect(patch.values["network.example.com/flannel-backend-v6-data"] == #"{"VNI":4096,"VtepMAC":"02:aa:bb:cc:dd:ff"}"#)
     }
 
     @Test

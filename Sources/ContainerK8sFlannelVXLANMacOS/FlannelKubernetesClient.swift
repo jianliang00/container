@@ -116,7 +116,9 @@ public final class FlannelKubernetesClient: FlannelKubernetesReading, FlannelKub
             throw FlannelVXLANError.invalidConfiguration("vtepMAC must be a valid unicast MAC address")
         }
 
-        let backendData = try JSONEncoder().encode(FlannelBackendLeaseData(vni: vni, vtepMAC: normalizedMAC))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let backendData = try encoder.encode(FlannelBackendLeaseData(vni: vni, vtepMAC: normalizedMAC))
         guard let backendDataString = String(data: backendData, encoding: .utf8) else {
             throw FlannelVXLANError.invalidConfiguration("failed to encode VXLAN backend data")
         }
@@ -139,7 +141,7 @@ public final class FlannelKubernetesClient: FlannelKubernetesReading, FlannelKub
             guard let normalizedIPv6MAC = FlannelVTEPMAC.normalize(vtepMACIPv6) else {
                 throw FlannelVXLANError.invalidConfiguration("vtepMACIPv6 must be a valid unicast MAC address")
             }
-            let backendV6Data = try JSONEncoder().encode(
+            let backendV6Data = try encoder.encode(
                 FlannelBackendLeaseData(vni: vni, vtepMAC: normalizedIPv6MAC)
             )
             guard let backendV6DataString = String(data: backendV6Data, encoding: .utf8) else {

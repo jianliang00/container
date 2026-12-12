@@ -354,6 +354,15 @@ public struct KubeProxyServiceSpec: Codable, Sendable, Hashable {
     public var internalTrafficPolicy: KubeProxyInternalTrafficPolicy?
     public var ports: [KubeProxyServicePort]
 
+    private enum CodingKeys: String, CodingKey {
+        case type
+        case clusterIP
+        case clusterIPs
+        case ipFamilies
+        case internalTrafficPolicy
+        case ports
+    }
+
     public init(
         type: String? = nil,
         clusterIP: String? = nil,
@@ -368,6 +377,18 @@ public struct KubeProxyServiceSpec: Codable, Sendable, Hashable {
         self.ipFamilies = ipFamilies
         self.internalTrafficPolicy = internalTrafficPolicy
         self.ports = ports
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            type: try container.decodeIfPresent(String.self, forKey: .type),
+            clusterIP: try container.decodeIfPresent(String.self, forKey: .clusterIP),
+            clusterIPs: try container.decodeIfPresent([String].self, forKey: .clusterIPs),
+            ipFamilies: try container.decodeIfPresent([String].self, forKey: .ipFamilies),
+            internalTrafficPolicy: try container.decodeIfPresent(KubeProxyInternalTrafficPolicy.self, forKey: .internalTrafficPolicy),
+            ports: try container.decodeIfPresent([KubeProxyServicePort].self, forKey: .ports) ?? []
+        )
     }
 }
 

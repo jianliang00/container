@@ -320,6 +320,27 @@ struct KubeProxyCompilerTests {
     }
 
     @Test
+    func portlessHeadlessServicesDoNotBlockClusterIPRules() throws {
+        let serviceData = Data(
+            """
+            {"items":[
+                {"metadata":{"namespace":"default","name":"no-ports"},"spec":{"clusterIP":"None"}},
+                {"metadata":{"namespace":"default","name":"null-ports"},"spec":{"clusterIP":"None","ports":null}},
+                {"metadata":{"namespace":"default","name":"echo"},"spec":{"clusterIP":"10.96.0.42","ports":[{"name":"http","port":80,"targetPort":"http"}]}}
+            ]}
+            """.utf8
+        )
+        let serviceList = try JSONDecoder().decode(KubeProxyServiceList.self, from: serviceData)
+        let snapshot = KubeProxySnapshot(services: serviceList.items, endpointSlices: makeSnapshot().endpointSlices)
+        let ruleSet = KubeProxyCompiler.compile(snapshot: snapshot, nodeName: "node-a")
+
+        #expect(serviceList.items.prefix(2).map { $0.spec?.ports } == [[], []])
+        #expect(ruleSet.rules.map(\.serviceName) == ["echo"])
+        #expect(ruleSet.rules.first?.clusterIP == "10.96.0.42")
+        #expect(ruleSet.rules.first?.servicePort == 80)
+    }
+
+    @Test
     func decodesNullOrMissingEndpointSliceEndpointsAsEmpty() throws {
         let endpointSliceData = Data(
             #"{"items":[{"metadata":{"namespace":"default","name":"null-endpoints"},"addressType":"IPv4","endpoints":null,"ports":[]},{"metadata":{"namespace":"default","name":"missing-endpoints"},"addressType":"IPv6","ports":[]}]}"#

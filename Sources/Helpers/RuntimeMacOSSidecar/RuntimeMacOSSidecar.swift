@@ -1872,6 +1872,7 @@ actor MacOSSidecarService {
                     backing: .buffered,
                     defer: false
                 )
+                window.isReleasedWhenClosed = false
                 window.title = title
                 window.minSize = NSSize(width: 800, height: 500)
                 window.center()

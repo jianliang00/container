@@ -22,6 +22,7 @@ import ContainerizationError
 import Darwin
 import Foundation
 import GRPC
+import Synchronization
 
 public struct CRIShimRuntimeVersionInfo: Equatable, Sendable {
     public var runtimeName: String
@@ -106,6 +107,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
     private let streamingServer: CRIShimStreamingServer?
     private let handlerLogger: CRIShimGRPCHandlerLogger
     private let lifecycleCoordinator = CRIShimLifecycleCoordinator()
+    private let listedStoppedSandboxes = Mutex<Set<CRIShimSandboxMetadata>>([])
     private let imageGCProtection: CRIShimImageGCProtection
     let sandboxImagePulls = CRIShimSandboxImagePulls()
 
@@ -1015,6 +1017,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             var response = Runtime_V1_ListPodSandboxResponse()
             var sandboxes: [CRIShimSandboxMetadata] = []
             let storedSandboxes = try metadataStore.listSandboxes()
+            listedStoppedSandboxes.withLock { $0.formIntersection(storedSandboxes) }
             sandboxes.reserveCapacity(storedSandboxes.count)
             for metadata in storedSandboxes {
                 let reconciled = try await withSandboxLifecycleLock(id: metadata.id) {
@@ -1024,10 +1027,23 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                     let hasActiveContainers = try metadataStore.listContainers().contains {
                         $0.sandboxID == metadata.id && ($0.state == .created || $0.state == .running)
                     }
-                    return try await reconciledSandboxObservationLocked(
+                    if hasActiveContainers {
+                        _ = listedStoppedSandboxes.withLock { $0.remove(current) }
+                    } else if listedStoppedSandboxes.withLock({ $0.contains(current) }) {
+                        return current
+                    }
+                    let observed = try await reconciledSandboxObservationLocked(
                         for: current,
                         hasActiveContainers: hasActiveContainers
-                    )?.metadata
+                    )
+                    // A stored terminal state alone is insufficient for records from older runtimes.
+                    // List can reuse a stopped snapshot or confirmed absence until the record changes.
+                    if !hasActiveContainers, current.state == .stopped || current.state == .released,
+                        let observed, observed.snapshot == nil || observed.snapshot?.status == .stopped
+                    {
+                        _ = listedStoppedSandboxes.withLock { $0.insert(current) }
+                    }
+                    return observed?.metadata
                 }
                 if let reconciled {
                     sandboxes.append(reconciled)

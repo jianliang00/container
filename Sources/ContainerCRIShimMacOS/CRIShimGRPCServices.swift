@@ -973,10 +973,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                     return lhs.createdAt < rhs.createdAt
                 })
             for container in storedContainers {
-                _ = try await reconciledContainerMetadata(
-                    container,
-                    includeRuntimeDetailsForExitedContainer: true
-                )
+                _ = try await reconciledContainerMetadata(container)
             }
 
             return try await withSandboxLifecycleLock(id: sandboxID) {
@@ -1098,10 +1095,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                     CRIShimLifecycleCoordinator.sandboxKey(metadata.sandboxID),
                     read: { try self.metadataStore.container(id: metadata.id) }
                 ) { current in
-                    try await self.reconciledContainerMetadataLocked(
-                        current,
-                        includeRuntimeDetailsForExitedContainer: false
-                    )?.metadata
+                    try await self.reconciledContainerMetadataLocked(current, purpose: .list)?.metadata
                 }
                 if let reconciled {
                     containers.append(reconciled)
@@ -1310,19 +1304,16 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                     }
                     do {
                         try await runtimeManager.startSandbox(id: sandbox.runtimeSandboxID, presentGUI: handler.guiEnabled)
-                    } catch {
-                        // Persist only an explicit terminal runtime failure.
-                        // A stopped snapshot alone also describes a sandbox
-                        // whose first VM launch has not started yet.
-                        if let snapshot = try? await runtimeManager.inspectSandbox(id: sandbox.runtimeSandboxID),
-                            snapshot.failureReason != nil
-                        {
-                            _ = try metadataStore.updateSandbox(id: sandbox.id) { current in
-                                current = current.applying(sandboxSnapshot: snapshot)
-                                current.updatedAt = Date()
-                            }
+                    } catch let startupError {
+                        do {
+                            try await reconcileFailedSandboxStart(sandbox)
+                        } catch {
+                            handlerLogger.logger.warning(
+                                "failed to reconcile sandbox after startup error",
+                                metadata: ["sandbox": "\(sandbox.id)", "error": "\(error)"]
+                            )
                         }
-                        throw error
+                        throw startupError
                     }
                     _ = try metadataStore.updateSandbox(id: sandbox.id) { current in
                         if current.state == .ready {
@@ -1485,9 +1476,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
     // already hold it; acquiring a container lock here would invert lock order.
     private func removeContainerResourcesLocked(_ storedMetadata: CRIShimContainerMetadata) async throws {
         guard
-            let reconciled = try await reconciledContainerMetadataLocked(
-                storedMetadata, includeRuntimeDetailsForExitedContainer: false
-            )
+            let reconciled = try await reconciledContainerMetadataLocked(storedMetadata, purpose: .remove)
         else {
             throw CRIShimMetadataStoreError.notFound(kind: .container, id: storedMetadata.id)
         }
@@ -1522,10 +1511,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                 throw CRIShimMetadataStoreError.notFound(kind: .container, id: containerID)
             }
             guard
-                let reconciled = try await reconciledContainerMetadata(
-                    storedMetadata,
-                    includeRuntimeDetailsForExitedContainer: true
-                )
+                let reconciled = try await reconciledContainerMetadata(storedMetadata)
             else {
                 throw CRIShimMetadataStoreError.notFound(kind: .container, id: containerID)
             }
@@ -1621,34 +1607,56 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
         return metadata
     }
 
+    private enum ContainerObservationPurpose {
+        case list, status, remove
+    }
+
     private func reconciledContainerMetadata(
-        _ metadata: CRIShimContainerMetadata,
-        includeRuntimeDetailsForExitedContainer: Bool = false
+        _ metadata: CRIShimContainerMetadata
     ) async throws -> (metadata: CRIShimContainerMetadata, workloadSnapshot: WorkloadSnapshot?)? {
         try await withContainerLifecycleLock(id: metadata.id) {
             try await withSandboxLifecycleLock(id: metadata.sandboxID) {
                 guard let current = try metadataStore.container(id: metadata.id) else {
                     return nil
                 }
-                return try await reconciledContainerMetadataLocked(
-                    current,
-                    includeRuntimeDetailsForExitedContainer: includeRuntimeDetailsForExitedContainer
-                )
+                return try await reconciledContainerMetadataLocked(current, purpose: .status)
             }
         }
     }
 
     private func reconciledContainerMetadataLocked(
         _ metadata: CRIShimContainerMetadata,
-        includeRuntimeDetailsForExitedContainer: Bool
+        purpose: ContainerObservationPurpose
     ) async throws -> (metadata: CRIShimContainerMetadata, workloadSnapshot: WorkloadSnapshot?)? {
-        if !includeRuntimeDetailsForExitedContainer,
+        if purpose != .status,
             metadata.state == .exited || metadata.state == .removed
         {
             return (metadata, nil)
         }
 
-        let observation = try await confirmedWorkloadObservation(for: metadata)
+        let runtimeSandboxID = try metadataStore.sandbox(id: metadata.sandboxID)?.runtimeSandboxID ?? metadata.sandboxID
+        let observation: CRIShimWorkloadObservation
+        do {
+            observation = try await confirmedWorkloadObservation(for: metadata, runtimeSandboxID: runtimeSandboxID)
+        } catch {
+            if error is CancellationError { throw error }
+            try Task.checkCancellation()
+            // Keep the last committed record visible to PLEG. A failed probe
+            // cannot prove exit or authorize removal of a workload.
+            if purpose == .list {
+                handlerLogger.logger.debug(
+                    "using committed workload state after inspection failed",
+                    metadata: ["sandbox": "\(runtimeSandboxID)", "container": "\(metadata.id)", "error": "\(error)"]
+                )
+                return (metadata, nil)
+            }
+            if purpose == .status, let sandbox = try? await runtimeManager.inspectSandbox(id: runtimeSandboxID),
+                sandbox.status == .stopping
+            {
+                return (metadata, nil)
+            }
+            throw error
+        }
         let observedAt = Date()
         guard
             let reconciledMetadata = try metadataStore.updateContainer(
@@ -1681,11 +1689,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
 
     private func confirmedWorkloadObservation(
         for metadata: CRIShimContainerMetadata,
+        runtimeSandboxID: String,
         confirmSuccessfulTerminal: Bool = false
     ) async throws -> CRIShimWorkloadObservation {
-        let runtimeSandboxID =
-            try metadataStore.sandbox(id: metadata.sandboxID)?.runtimeSandboxID
-            ?? metadata.sandboxID
         let requiresConfirmation = metadata.state == .created || metadata.state == .running
         let attempts = requiresConfirmation ? criShimLifecycleConfirmationAttempts : 1
         var inconclusiveSnapshot: WorkloadSnapshot?
@@ -2020,6 +2026,22 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
         )
     }
 
+    private func reconcileFailedSandboxStart(_ sandbox: CRIShimSandboxMetadata) async throws {
+        let snapshot = try await runtimeManager.inspectSandbox(id: sandbox.runtimeSandboxID)
+        if snapshot.status == .stopping, sandbox.annotations[CRIShimMachineStateAnnotation.enabled] != "true" {
+            // A prepared runtime can survive a failed start. Finish its verified
+            // stop here. Machine-state sandboxes require their own lease recovery.
+            var failedSandbox = sandbox
+            try await stopSandboxResources(metadata: &failedSandbox)
+        } else if snapshot.failureReason != nil {
+            // A stopped snapshot alone can also describe an unstarted VM.
+            _ = try metadataStore.updateSandbox(id: sandbox.id) { current in
+                current = current.applying(sandboxSnapshot: snapshot)
+                current.updatedAt = Date()
+            }
+        }
+    }
+
     private func stopSandboxResources(metadata: inout CRIShimSandboxMetadata) async throws {
         var firstError: (any Error)?
         func record(_ error: any Error) {
@@ -2048,11 +2070,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                     metadata: metadata,
                     stopOptions: criShimPodSandboxStopOptions
                 )
-                if isStopped {
-                    sandboxStopped = true
-                } else {
-                    record(error)
-                }
+                // Keep the network attached while the VM may still be running.
+                guard isStopped else { throw error }
+                sandboxStopped = true
             }
         }
 
@@ -2085,6 +2105,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                 if finalWorkloadSnapshot.map(hasCompleteRuntimeExit) != true || finalWorkloadSnapshot?.exitCode == 0,
                     let observation = try? await confirmedWorkloadObservation(
                         for: container,
+                        runtimeSandboxID: metadata.runtimeSandboxID,
                         confirmSuccessfulTerminal: true
                     ),
                     case .snapshot(let snapshot) = observation

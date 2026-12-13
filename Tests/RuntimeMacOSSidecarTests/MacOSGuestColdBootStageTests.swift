@@ -15,11 +15,39 @@
 //===----------------------------------------------------------------------===//
 
 #if os(macOS)
+import Foundation
 import Testing
 
 @testable import container_runtime_macos_sidecar
 
 struct MacOSGuestColdBootStageTests {
+    @Test(arguments: [1, 3, 6])
+    func guestHostNameRetriesAreBounded(firstSuccess: Int) throws {
+        let command = "/usr/sbin/scutil --set LocalHostName \"$1\""
+        let script = MacOSSidecarService.guestLocalHostNameScript
+        try #require(script.contains(command))
+        let mock = """
+            calls=0
+            set_name() {
+                calls=$((calls + 1))
+                echo "$calls"
+                [ "$calls" -ge \(firstSuccess) ] || return 7
+            }
+            """
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        let output = Pipe()
+        process.standardOutput = output
+        let testScript = script.replacingOccurrences(of: command, with: "set_name")
+            .replacingOccurrences(of: "/bin/sleep 1", with: ":")
+        process.arguments = ["-c", mock + "\n" + testScript, "guest-local-hostname", "mac-test", "managed"]
+        try process.run()
+        process.waitUntilExit()
+        let calls = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(calls.split(separator: "\n").count == min(5, firstSuccess))
+        #expect(process.terminationStatus == (firstSuccess > 5 ? 7 : 0))
+    }
+
     @Test
     func guestReadinessPrecedesNetworkActivation() throws {
         let stages = MacOSGuestColdBootStage.orderedStages

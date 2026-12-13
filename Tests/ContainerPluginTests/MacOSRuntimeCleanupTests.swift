@@ -118,6 +118,40 @@ struct MacOSRuntimeCleanupTests {
         #expect(scans == 3)
     }
 
+    @Test(arguments: [false, true])
+    func gracefulExitBeforeBootoutNeverRemovesAReplacement(replaced: Bool) throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let label = "gui/501/sidecar"
+        var probes = 0
+        var removed = false
+        var cleanup = MacOSRuntimeCleanup()
+        cleanup.sleep = {}
+        cleanup.processIdentity = { _ in nil }
+        cleanup.run = { executable, args in
+            if executable.hasSuffix("lsof") { return .init(status: 0, output: "") }
+            #expect(args.last == label)
+            if args[0] == "bootout" {
+                removed = true
+                return .init(status: 0, output: "")
+            }
+            if removed { return .init(status: 113, output: "", error: "Could not find service") }
+            probes += 1
+            if probes == 1 { return .init(status: 0, output: "pid = 42") }
+            return .init(status: 0, output: replaced ? "pid = 43" : "state = not running")
+        }
+        if replaced {
+            #expect(throws: (any Error).self) {
+                try cleanup.stop(id: root.lastPathComponent, root: root, sidecarLabel: label)
+            }
+            #expect(!removed)
+            #expect(MacOSRuntimeCleanup.isPending(root: root))
+        } else {
+            try cleanup.stop(id: root.lastPathComponent, root: root, sidecarLabel: label)
+            #expect(removed)
+        }
+    }
+
     @Test
     func bootoutFailureRetainsRetryRecord() throws {
         let root = try root()

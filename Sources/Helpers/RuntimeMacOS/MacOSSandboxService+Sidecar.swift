@@ -219,12 +219,12 @@ extension MacOSSandboxService {
             throw error
         } catch {
             writeContainerLog(Data(("sidecar vm bootstrap failed [label=\(launchLabel)] error=\(String(describing: error))\n").utf8))
+            // The sandbox startup owner tears down the sidecar and network together.
             sidecarHandle = SidecarHandle(
                 launchLabel: launchLabel,
                 client: client
             )
             retainedLease = true
-            try await stopAndQuitSidecarIfPresent()
             throw error
         }
     }

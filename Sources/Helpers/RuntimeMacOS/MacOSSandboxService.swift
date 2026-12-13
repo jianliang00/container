@@ -596,12 +596,13 @@ extension MacOSSandboxService {
         projectedVolumeTask = nil
         guestMountPreparation?.cancel()
         projectedVolumeGenerations.removeAll()
+        let guestBootstrapped = sandboxState != .created
         sandboxState = .stopping
         writeContainerLog(Data(("stop requested signal=\(stopSignalName) timeout=\(stopOptions.timeoutInSeconds)\n").utf8))
 
         var lifecycleState: MacOSVMRuntimeState?
         #if arch(arm64)
-        if let handle = sidecarHandle {
+        if guestBootstrapped, let handle = sidecarHandle {
             do {
                 lifecycleState = try handle.client.capabilities(timeoutSeconds: 1).lifecycleState
             } catch {
@@ -609,7 +610,7 @@ extension MacOSSandboxService {
             }
         }
         #endif
-        try await MacOSSandboxStopSequence.run(lifecycleState: lifecycleState) {
+        try await MacOSSandboxStopSequence.run(guestBootstrapped: guestBootstrapped, lifecycleState: lifecycleState) {
             await self.stopGuestWorkloadsIfNeeded(stopOptions: stopOptions, signal: stopSignal)
         } stopVirtualMachine: {
             await self.stopSocketForwarders()
@@ -1039,10 +1040,16 @@ extension MacOSSandboxService {
                 )
             )
             throw error.containerizationError
-        } catch {
+        } catch let startupError {
             await stopSocketForwarders()
             #if arch(arm64)
-            try await stopAndQuitSidecarIfPresent()
+            do {
+                try await stopAndQuitSidecarIfPresent()
+            } catch {
+                // Retain the handle and leases until an explicit stop can prove exit.
+                writeContainerLog(Data(("sidecar cleanup pending after failed bootstrap: \(describeError(error))\n").utf8))
+                throw startupError
+            }
             #endif
             if let guestAgentLogCaptureProcessID,
                 let session = sessions.removeValue(forKey: guestAgentLogCaptureProcessID)
@@ -1053,7 +1060,7 @@ extension MacOSSandboxService {
             await releaseSandboxNetworkStateIfNeeded()
             discardWorkloadSession(workloadID: config.id)
             recordTerminatedBootstrapFailure()
-            throw error
+            throw startupError
         }
 
         sandboxState = .booted

@@ -1449,28 +1449,35 @@ actor MacOSSidecarService {
         }
     }
 
+    // The guest agent can accept commands before SystemConfiguration accepts
+    // writes. Retry only the idempotent name change within the bootstrap deadline.
+    static let guestLocalHostNameScript = """
+        set -eu
+        attempt=1
+        until /usr/sbin/scutil --set LocalHostName "$1"; do
+            status=$?
+            if [ "$attempt" -ge 5 ]; then exit "$status"; fi
+            attempt=$((attempt + 1))
+            /bin/sleep 1
+        done
+        marker=/var/db/container-macos-deferred-network-service
+        if [ "$2" = restore ] && [ -f "$marker" ]; then
+            service=$(/bin/cat "$marker")
+            /usr/sbin/networksetup -setnetworkserviceenabled "$service" on
+            /usr/sbin/networksetup -listallnetworkservices | /usr/bin/grep -Fx -- "$service" >/dev/null
+            /bin/rm "$marker"
+        fi
+        """
+
     private func setGuestLocalHostName(sandboxID: String, restorePreparedNetwork: Bool, fd: Int32) throws {
         let digest = SHA256.hash(data: Data(sandboxID.utf8))
         let name = "mac-" + digest.prefix(16).map { String(format: "%02x", $0) }.joined()
-
-        // Managed guests enable their network services when applying the network lease below.
-        let script = """
-            set -eu
-            /usr/sbin/scutil --set LocalHostName "$1"
-            marker=/var/db/container-macos-deferred-network-service
-            if [ "$2" = restore ] && [ -f "$marker" ]; then
-                service=$(/bin/cat "$marker")
-                /usr/sbin/networksetup -setnetworkserviceenabled "$service" on
-                /usr/sbin/networksetup -listallnetworkservices | /usr/bin/grep -Fx -- "$service" >/dev/null
-                /bin/rm "$marker"
-            fi
-            """
 
         try MacOSSidecarSocketIO.writeJSONFrame(
             SidecarGuestAgentFrame.exec(
                 id: UUID().uuidString,
                 executable: "/bin/sh",
-                arguments: ["-c", script, "guest-local-hostname", name, restorePreparedNetwork ? "restore" : "managed"],
+                arguments: ["-c", Self.guestLocalHostNameScript, "guest-local-hostname", name, restorePreparedNetwork ? "restore" : "managed"],
                 environment: nil,
                 rootDirectory: nil,
                 workingDirectory: "/",
@@ -1484,6 +1491,7 @@ actor MacOSSidecarService {
         )
 
         let deadline = sidecarReadDeadline(timeoutSeconds: 20)
+        var diagnostics = Data()
         while true {
             let frame = try MacOSSidecarSocketIO.readJSONFrame(
                 SidecarGuestAgentFrame.self,
@@ -1491,11 +1499,17 @@ actor MacOSSidecarService {
                 timeoutMilliseconds: try sidecarRemainingReadMilliseconds(until: deadline)
             )
             switch frame.type {
+            case .stderr:
+                if let data = frame.data {
+                    diagnostics.append(data.prefix(512 - diagnostics.count))
+                }
             case .exit where frame.exitCode == 0:
                 log.info("guest local hostname configured", metadata: ["local_hostname": "\(name)"])
                 return
             case .exit:
-                throw ContainerizationError(.internalError, message: "setting guest local hostname exited with code \(frame.exitCode ?? 1)")
+                let detail = String(decoding: diagnostics, as: UTF8.self).split(whereSeparator: \.isNewline).joined(separator: " ")
+                let message = "setting guest local hostname exited with code \(frame.exitCode ?? 1)"
+                throw ContainerizationError(.internalError, message: detail.isEmpty ? message : "\(message): \(detail)")
             case .error:
                 throw ContainerizationError(.internalError, message: "setting guest local hostname failed: \(frame.message ?? "unknown error")")
             default:

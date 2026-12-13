@@ -5509,6 +5509,78 @@ struct CRIShimRuntimeServerTests {
     }
 
     @Test
+    func failedStartFinishesPendingStatelessCleanupAndReportsOriginalError() async throws {
+        let directory = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try makeRunningLifecycleMetadataStore(at: directory, sandboxState: .ready, containerState: .created)
+        let runtime = RecordingRuntimeManager(
+            execSyncResult: ExecSyncResult(exitCode: 0, stdout: Data(), stderr: Data()),
+            sandboxSnapshots: ["sandbox-1": makeLifecycleSandboxSnapshot(status: .stopped)]
+        )
+        runtime.startSandboxHook = { throw CRIShimError.unavailable("guest bootstrap failed") }
+        runtime.startSandboxFailureSnapshot = makeLifecycleSandboxSnapshot(status: .stopping)
+        try await withLifecycleRuntimeClient(stateDirectory: directory, metadataStore: store, runtimeManager: runtime) { client in
+            do {
+                _ = try await client.startContainer(.with { $0.containerID = "container-1" })
+                Issue.record("bootstrap failure was lost")
+            } catch let status as GRPCStatus {
+                #expect(status.code == .unavailable)
+                #expect(status.message?.contains("guest bootstrap failed") == true)
+            }
+            #expect(runtime.stopSandboxCalls.map(\.id) == ["sandbox-1"])
+            #expect(runtime.startWorkloadCalls.isEmpty)
+            #expect(try store.sandbox(id: "sandbox-1")?.state == .stopped)
+            #expect(try store.container(id: "container-1")?.state == .exited)
+        }
+    }
+
+    @Test
+    func pendingCleanupDoesNotBlockPeerInventoryOrClaimExit() async throws {
+        let directory = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try makeRunningLifecycleMetadataStore(at: directory, sandboxState: .ready, containerState: .created)
+        var peer = try #require(try store.sandbox(id: "sandbox-1"))
+        peer.id = "sandbox-2"
+        peer.runtimeSandboxID = peer.id
+        peer.state = .running
+        try store.upsertSandbox(peer)
+        var other = try #require(try store.container(id: "container-1"))
+        other.id = "container-2"
+        other.runtimeWorkloadID = other.id
+        other.sandboxID = peer.id
+        try store.upsertContainer(other)
+        let runtime = RecordingRuntimeManager(
+            execSyncResult: ExecSyncResult(exitCode: 0, stdout: Data(), stderr: Data()),
+            sandboxSnapshots: [
+                "sandbox-1": makeLifecycleSandboxSnapshot(status: .stopping),
+                "sandbox-2": makeLifecycleSandboxSnapshot(status: .running),
+            ]
+        )
+        runtime.inspectWorkloadError = CRIShimError.internalError("cannot inspect a stopping sandbox")
+        runtime.inspectWorkloadResults[other.id] = Array(repeating: makeLifecycleWorkloadSnapshot(id: other.id, status: .running), count: 2)
+        try await withLifecycleRuntimeClient(stateDirectory: directory, metadataStore: store, runtimeManager: runtime) { client in
+            let list = try await client.listContainers(.init())
+            #expect(list.containers.map(\.id) == ["container-1", "container-2"])
+            #expect(list.containers.map(\.state) == [.containerCreated, .containerRunning])
+            let filtered = try await client.listContainers(.with { $0.filter.state.state = .containerRunning })
+            #expect(filtered.containers.map(\.id) == ["container-2"])
+            let pod = try await client.podSandboxStatus(.with { $0.podSandboxID = "sandbox-1" })
+            #expect(pod.status.state == .sandboxNotready)
+            #expect(try store.container(id: "container-1")?.state == .created)
+            #expect(runtime.stopSandboxCalls.isEmpty)
+            do {
+                _ = try await client.removeContainer(.with { $0.containerID = "container-1" })
+                Issue.record("cleanup without exit proof succeeded")
+            } catch let status as GRPCStatus {
+                #expect(status.code == .internalError)
+            }
+            #expect(try store.container(id: "container-1") != nil)
+            _ = try await client.stopPodSandbox(.with { $0.podSandboxID = "sandbox-1" })
+            #expect(try store.container(id: "container-1")?.state == .exited)
+        }
+    }
+
+    @Test
     func listsReturnCommittedStateDuringColdStart() async throws {
         let directory = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -6001,13 +6073,14 @@ private func makeRunningLifecycleMetadataStore(
 }
 
 private func makeLifecycleWorkloadSnapshot(
+    id: String = "container-1",
     status: RuntimeStatus,
     exitCode: Int32? = nil,
     exitedAt: Date? = nil
 ) -> WorkloadSnapshot {
     WorkloadSnapshot(
         configuration: WorkloadConfiguration(
-            id: "container-1",
+            id: id,
             processConfiguration: ProcessConfiguration(
                 executable: "/bin/sh",
                 arguments: ["-c", "while :; do sleep 60; done"],

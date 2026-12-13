@@ -264,7 +264,9 @@ public struct MacOSRuntimeCleanup {
                 try Self.recordProcess(.init(label: label, identity: identity), root: root)
             }
             if let currentPID = try servicePID(label: label) {
-                guard currentPID == pid else {
+                // A graceful quit can leave the same job registered without a
+                // process. Keep the original exit proof and reject a replacement.
+                guard currentPID == pid || currentPID == 0 else {
                     throw ContainerizationError(.invalidState, message: "launchd service changed before removing \(label)")
                 }
                 bootout = try run("/bin/launchctl", ["bootout", label])

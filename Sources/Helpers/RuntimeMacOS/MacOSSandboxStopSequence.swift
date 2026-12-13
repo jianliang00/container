@@ -18,14 +18,16 @@ import RuntimeMacOSSidecarShared
 
 enum MacOSSandboxStopSequence {
     static func run(
+        guestBootstrapped: Bool,
         lifecycleState: MacOSVMRuntimeState?,
         isolation: isolated (any Actor)? = #isolation,
         stopGuest: () async -> Void,
         stopVirtualMachine: () async throws -> Void
     ) async rethrows {
-        // A paused guest cannot process signals or filesystem requests. Do not
-        // resume it just to stop it: that would execute guest work after a checkpoint.
-        if lifecycleState != .paused && lifecycleState != .stopped {
+        // Failed bootstrap can leave a handle to a sidecar that has already
+        // quit. Retrying guest cleanup there would exhaust the stop RPC timeout.
+        // Never resume a paused guest to run cleanup after a checkpoint.
+        if guestBootstrapped && lifecycleState != .paused && lifecycleState != .stopped {
             await stopGuest()
         }
         // Callers may release runtime resources only after this verifies VM exit.

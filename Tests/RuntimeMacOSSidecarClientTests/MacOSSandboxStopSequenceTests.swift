@@ -21,10 +21,21 @@ import Testing
 @testable import container_runtime_macos
 
 struct MacOSSandboxStopSequenceTests {
+    @Test
+    func incompleteBootstrapSkipsGuestRequestsAndVerifiesNativeExit() async {
+        var calls: [String] = []
+        await MacOSSandboxStopSequence.run(guestBootstrapped: false, lifecycleState: nil) {
+            calls.append("guest")
+        } stopVirtualMachine: {
+            calls.append("native")
+        }
+        #expect(calls == ["native"])
+    }
+
     @Test(arguments: [MacOSVMRuntimeState.paused, .stopped])
     func inactiveGuestStopsNativelyWithoutGuestRequests(state: MacOSVMRuntimeState) async throws {
         var calls: [String] = []
-        await MacOSSandboxStopSequence.run(lifecycleState: state) {
+        await MacOSSandboxStopSequence.run(guestBootstrapped: true, lifecycleState: state) {
             calls.append("guest")
         } stopVirtualMachine: {
             calls.append("native")
@@ -35,7 +46,7 @@ struct MacOSSandboxStopSequenceTests {
     @Test(arguments: [MacOSVMRuntimeState?.some(.running), nil])
     func runningAndLegacyGuestsRetainGracefulShutdown(state: MacOSVMRuntimeState?) async throws {
         var calls: [String] = []
-        await MacOSSandboxStopSequence.run(lifecycleState: state) {
+        await MacOSSandboxStopSequence.run(guestBootstrapped: true, lifecycleState: state) {
             calls.append("guest")
         } stopVirtualMachine: {
             calls.append("native")
@@ -48,7 +59,7 @@ struct MacOSSandboxStopSequenceTests {
         enum StopFailure: Error { case stillRunning }
         var resourcesReleased = false
         do {
-            try await MacOSSandboxStopSequence.run(lifecycleState: state) {
+            try await MacOSSandboxStopSequence.run(guestBootstrapped: true, lifecycleState: state) {
             } stopVirtualMachine: {
                 throw StopFailure.stillRunning
             }

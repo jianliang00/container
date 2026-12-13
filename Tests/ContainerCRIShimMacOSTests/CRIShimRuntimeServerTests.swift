@@ -5390,6 +5390,33 @@ struct CRIShimRuntimeServerTests {
         #expect(try metadataStore.sandbox(id: "sandbox-1")?.state == .running)
     }
 
+    @Test(arguments: [false, true])
+    func listReusesConfirmedStoppedSandboxUntilMetadataChanges(runtimeMissing: Bool) async throws {
+        let stateDirectory = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: stateDirectory) }
+        let store = try makeRunningLifecycleMetadataStore(at: stateDirectory, containerState: .exited)
+        _ = try store.updateSandbox(id: "sandbox-1") { $0.state = .stopped }
+        let runtime = RecordingRuntimeManager(
+            execSyncResult: ExecSyncResult(exitCode: 0, stdout: Data(), stderr: Data()),
+            sandboxSnapshots: runtimeMissing ? [:] : ["sandbox-1": makeLifecycleSandboxSnapshot(status: .stopped)]
+        )
+        runtime.inspectSandboxResults["sandbox-1"] = [makeLifecycleSandboxSnapshot(status: .stopping)]
+        try await withLifecycleRuntimeClient(stateDirectory: stateDirectory, metadataStore: store, runtimeManager: runtime) { client in
+            for expectedCalls in [1, 2, 2] {
+                let list = try await client.listPodSandbox(Runtime_V1_ListPodSandboxRequest())
+                #expect(list.items.map(\.state) == [.sandboxNotready])
+                #expect(runtime.inspectSandboxCalls.count == expectedCalls)
+            }
+            _ = try store.updateSandbox(id: "sandbox-1") { $0.updatedAt = Date() }
+            _ = try await client.listPodSandbox(Runtime_V1_ListPodSandboxRequest())
+            #expect(runtime.inspectSandboxCalls.count == 3)
+            _ = try await client.removePodSandbox(.with { $0.podSandboxID = "sandbox-1" })
+            #expect(runtime.stopSandboxCalls.map(\.id) == ["sandbox-1"])
+            #expect(runtime.inspectSandboxCalls.count > 3)
+            #expect(runtime.removeSandboxCalls.map(\.id) == ["sandbox-1"])
+        }
+    }
+
     @Test
     func confirmedMissingSandboxPreservesReadyWhenWorkloadIsRunning() async throws {
         let stateDirectory = makeTemporaryDirectory()

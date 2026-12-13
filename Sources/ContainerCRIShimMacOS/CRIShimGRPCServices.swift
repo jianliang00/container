@@ -58,6 +58,25 @@ private actor CRIShimLifecycleCoordinator {
         }
     }
 
+    static func sandboxKey(_ id: String) -> String { "sandbox:\(id.trimmed)" }
+    static func containerKey(_ id: String) -> String { "container:\(id.trimmed)" }
+
+    /// Lists can report the last committed state while a lifecycle transition owns the object.
+    /// Reserve every key together so observation never queues behind a VM boot with a partial lock.
+    func listedMetadata<Metadata: Sendable>(
+        for keys: String...,
+        read: @Sendable () async throws -> Metadata?,
+        reconcile: @Sendable (Metadata) async throws -> Metadata?
+    ) async rethrows -> Metadata? {
+        guard lockedKeys.isDisjoint(with: keys) else { return try await read() }
+        lockedKeys.formUnion(keys)
+        defer {
+            for key in keys { release(key) }
+        }
+        guard let current = try await read() else { return nil }
+        return try await reconcile(current)
+    }
+
     func release(_ key: String) {
         guard var queuedWaiters = waiters[key], !queuedWaiters.isEmpty else {
             lockedKeys.remove(key)
@@ -1020,10 +1039,10 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             listedStoppedSandboxes.withLock { $0.formIntersection(storedSandboxes) }
             sandboxes.reserveCapacity(storedSandboxes.count)
             for metadata in storedSandboxes {
-                let reconciled = try await withSandboxLifecycleLock(id: metadata.id) {
-                    guard let current = try metadataStore.sandbox(id: metadata.id) else {
-                        return nil as CRIShimSandboxMetadata?
-                    }
+                let reconciled = try await lifecycleCoordinator.listedMetadata(
+                    for: CRIShimLifecycleCoordinator.sandboxKey(metadata.id),
+                    read: { try self.metadataStore.sandbox(id: metadata.id) }
+                ) { current in
                     let hasActiveContainers = try metadataStore.listContainers().contains {
                         $0.sandboxID == metadata.id && ($0.state == .created || $0.state == .running)
                     }
@@ -1074,8 +1093,18 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             var containers: [CRIShimContainerMetadata] = []
             containers.reserveCapacity(storedContainers.count)
             for metadata in storedContainers {
-                if let reconciled = try await reconciledContainerMetadata(metadata) {
-                    containers.append(reconciled.metadata)
+                let reconciled = try await lifecycleCoordinator.listedMetadata(
+                    for: CRIShimLifecycleCoordinator.containerKey(metadata.id),
+                    CRIShimLifecycleCoordinator.sandboxKey(metadata.sandboxID),
+                    read: { try self.metadataStore.container(id: metadata.id) }
+                ) { current in
+                    try await self.reconciledContainerMetadataLocked(
+                        current,
+                        includeRuntimeDetailsForExitedContainer: false
+                    )?.metadata
+                }
+                if let reconciled {
+                    containers.append(reconciled)
                 }
             }
             response.containers = filterCRIContainers(containers, request: request)
@@ -1907,14 +1936,14 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
         id: String,
         _ operation: () async throws -> Result
     ) async throws -> Result {
-        try await withLifecycleLock(key: "container:\(id.trimmed)", operation)
+        try await withLifecycleLock(key: CRIShimLifecycleCoordinator.containerKey(id), operation)
     }
 
     private func withSandboxLifecycleLock<Result>(
         id: String,
         _ operation: () async throws -> Result
     ) async throws -> Result {
-        try await withLifecycleLock(key: "sandbox:\(id.trimmed)", operation)
+        try await withLifecycleLock(key: CRIShimLifecycleCoordinator.sandboxKey(id), operation)
     }
 
     private func withLifecycleLock<Result>(

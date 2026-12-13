@@ -5509,6 +5509,38 @@ struct CRIShimRuntimeServerTests {
     }
 
     @Test
+    func listsReturnCommittedStateDuringColdStart() async throws {
+        let directory = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try makeRunningLifecycleMetadataStore(at: directory, sandboxState: .ready, containerState: .created)
+        let runtime = RecordingRuntimeManager(
+            execSyncResult: ExecSyncResult(exitCode: 0, stdout: Data(), stderr: Data()),
+            sandboxSnapshots: ["sandbox-1": makeLifecycleSandboxSnapshot(status: .stopped)],
+            workloadSnapshots: ["container-1": makeLifecycleWorkloadSnapshot(status: .unknown)]
+        )
+        let boot = RecordingPortForwardCallGate()
+        runtime.startSandboxHook = { await boot.wait() }
+        try await withLifecycleRuntimeClient(stateDirectory: directory, metadataStore: store, runtimeManager: runtime) { client in
+            defer { boot.release() }
+            let start = Task {
+                try await client.startContainer(.with { $0.containerID = "container-1" })
+            }
+            try await waitForCondition(description: "runtime sandbox boot") { boot.hasEntered }
+            let deadline = CallOptions(timeLimit: .timeout(.seconds(2)))
+            async let containers = client.listContainers(.init(), callOptions: deadline)
+            async let sandboxes = client.listPodSandbox(.init(), callOptions: deadline)
+            let (workloads, pods) = try await (containers, sandboxes)
+            #expect(workloads.containers.map(\.state) == [.containerCreated])
+            #expect(pods.items.map(\.state) == [.sandboxReady])
+            #expect(runtime.inspectSandboxCalls.isEmpty)
+            boot.release()
+            _ = try await start.value
+            let running = try await client.listContainers(.init())
+            #expect(running.containers.map(\.state) == [.containerRunning])
+        }
+    }
+
+    @Test
     func podSandboxStatusUsesStateAfterConcurrentStop() async throws {
         let stateDirectory = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: stateDirectory) }
@@ -5939,6 +5971,7 @@ struct CRIShimRuntimeServerTests {
 
 private func makeRunningLifecycleMetadataStore(
     at stateDirectory: URL,
+    sandboxState: CRIShimSandboxMetadata.State = .running,
     containerState: CRIShimContainerMetadata.State = .running
 ) throws -> CRIShimMetadataStore {
     let metadataStore = try CRIShimMetadataStore(rootURL: stateDirectory)
@@ -5947,7 +5980,7 @@ private func makeRunningLifecycleMetadataStore(
             id: "sandbox-1",
             runtimeHandler: "macos",
             sandboxImage: "example.com/macos/sandbox:latest",
-            state: .running,
+            state: sandboxState,
             createdAt: Date(timeIntervalSince1970: 1_780_000_000),
             updatedAt: Date(timeIntervalSince1970: 1_780_000_001)
         )
@@ -6893,7 +6926,7 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
     var streamExecWaitsForStartPermission = false
     var streamExecRejectsResizeBeforeStart = false
     var createSandboxHook: (@Sendable () throws -> Void)?
-    var startSandboxHook: (@Sendable () throws -> Void)?
+    var startSandboxHook: (@Sendable () async throws -> Void)?
     var startSandboxFailureSnapshot: SandboxSnapshot?
     var stopAndQuitMachineStateSidecarHook: (@Sendable (String) throws -> Void)?
     var removeSandboxRuntimeServiceError: (any Error)?
@@ -7004,7 +7037,7 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
         }
         startSandboxCalls.append((id: id, presentGUI: presentGUI))
         do {
-            try startSandboxHook?()
+            try await startSandboxHook?()
         } catch {
             if let startSandboxFailureSnapshot {
                 sandboxSnapshots[id] = startSandboxFailureSnapshot

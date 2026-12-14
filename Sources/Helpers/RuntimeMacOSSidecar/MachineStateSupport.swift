@@ -969,8 +969,9 @@ enum MacOSBlockDeviceBuilder {
             }
             switch device.kind {
             case .nativeASIFOverlay, .nativeASIFChain:
-                guard options?.blockDevices.count == 1 else {
-                    throw SidecarRPCError(code: "invalidStorageConfiguration", message: "native ASIF requires a single cold-boot disk")
+                let disks = options?.blockDevices ?? []
+                guard disks.first == device, disks.count == 1 || (disks.count == 2 && disks[1].isManagedDataDisk) else {
+                    throw SidecarRPCError(code: "invalidStorageConfiguration", message: "native ASIF only supports one additional managed data disk")
                 }
                 if let state = options?.machineState {
                     guard state.restoreStateID == nil, state.restoreStateGeneration == nil,

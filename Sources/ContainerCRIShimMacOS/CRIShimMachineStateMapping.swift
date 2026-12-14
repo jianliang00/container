@@ -44,6 +44,7 @@ public enum CRIShimMachineStateAnnotation {
     public static let restoreManifestDigest = prefix + "restore-manifest-digest"
     public static let restoreRequestID = prefix + "restore-request-id"
     public static let storageGeneration = prefix + "storage-generation"
+    public static let dataMount = prefix + "data-mount"
     public static let blockDevices = prefix + "block-devices"
 
     static let companionKeys = [
@@ -57,7 +58,7 @@ public enum CRIShimMachineStateAnnotation {
         restoreManifestDigest,
         restoreRequestID,
         storageGeneration,
-        blockDevices,
+        blockDevices, dataMount,
     ]
 }
 
@@ -209,7 +210,7 @@ func makeCRIShimMachineStateMapping(
     } else if storageKind != nil && storageKind != "nbd" || diskBundleDigest != nil {
         throw CRIShimError.invalidArgument("unsupported storage kind or misplaced disk bundle digest")
     }
-    let blockDevices: [ContainerConfiguration.MacOSGuestOptions.BlockDevice] =
+    var blockDevices: [ContainerConfiguration.MacOSGuestOptions.BlockDevice] =
         native
         ? [
             .init(
@@ -220,6 +221,25 @@ func makeCRIShimMachineStateMapping(
             annotations[CRIShimMachineStateAnnotation.blockDevices],
             allowedRoots: nodeConfig.nbdSocketAllowedRoots
         )
+
+    if let mount = annotations[CRIShimMachineStateAnnotation.dataMount] {
+        // Only the guest directory is supplied by the workload. Derive the
+        // socket from the admitted binding and the node's private socket root.
+        guard native || storageKind == "local-disk", let root = nodeConfig.nbdSocketAllowedRoots.first,
+            mount.hasPrefix("/Users/Shared/"),
+            let name = mount.split(separator: "/").last, mount == "/Users/Shared/" + name
+        else { throw CRIShimError.invalidArgument("invalid macOS data volume mount or root disk") }
+        _ = try requireSafeIdentifier(String(name), annotation: "data mount directory", maximumLength: 64)
+        let socket = URL(fileURLWithPath: root).appendingPathComponent(values.persistenceID + "-data.sock").path
+        let path = try validateAllowedUnixSocket(socket, allowedRoots: [root])
+        if !native {
+            blockDevices = [.init(identifier: "root", kind: .runtimeDiskImage, path: "Disk.img")]
+        }
+        var data = ContainerConfiguration.MacOSGuestOptions.BlockDevice(
+            identifier: "data", kind: .nbdUnixSocket, path: path, exportName: "root", timeoutSeconds: 30)
+        data.dataMount = mount
+        blockDevices.append(data)
+    }
 
     let storageRoot = try managedPathURL(nodeConfig.normalizedStorageRoot)
     let socketRoot = try managedPathURL(nodeConfig.normalizedControlSocketRoot)

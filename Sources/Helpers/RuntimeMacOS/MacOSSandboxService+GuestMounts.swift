@@ -51,7 +51,8 @@ extension MacOSSandboxService {
         startProjectedVolumeUpdates(projections)
         shares.removeAll { $0.projectsIntoGuestDisk }
 
-        guard !shares.isEmpty else {
+        let dataMount = containerConfig.macosGuest?.blockDevices.first(where: { $0.isManagedDataDisk })?.dataMount
+        guard !shares.isEmpty || dataMount != nil else {
             guestMountsPrepared = true
             return
         }
@@ -61,7 +62,7 @@ extension MacOSSandboxService {
             processID: processID,
             config: ProcessConfiguration(
                 executable: "/bin/sh",
-                arguments: ["-ceu", Self.guestMountBootstrapScript(shares: shares)],
+                arguments: ["-ceu", Self.guestMountBootstrapScript(shares: shares, dataMount: dataMount)],
                 environment: [],
                 workingDirectory: "/",
                 terminal: false,
@@ -112,7 +113,7 @@ extension MacOSSandboxService {
         closeSessionResources(session)
     }
 
-    private static func guestMountBootstrapScript(shares: [MacOSGuestMountMapping.HostPathShare]) -> String {
+    private static func guestMountBootstrapScript(shares: [MacOSGuestMountMapping.HostPathShare], dataMount: String?) -> String {
         var lines = [
             "set -euo pipefail",
             "",
@@ -173,6 +174,28 @@ extension MacOSSandboxService {
             "",
         ]
 
+        if let dataMount {
+            // Disk Arbitration mounts the preformatted data volume. Never create
+            // a local fallback directory or erase a disk discovered in the VM.
+            lines.append(
+                """
+                volume=/Volumes/KrossData
+                wait_for_shared_path "$volume"
+                info=$(/usr/sbin/diskutil info -plist "$volume")
+                value() { printf '%s' "$info" | /usr/bin/plutil -extract "$1" raw -o - -; }
+                test "$(value MountPoint)" = "$volume"
+                test "$(value FilesystemType)" = apfs
+                test "$(value VolumeName)" = KrossData
+                test "$(value WritableVolume)" = true
+                data="$volume/data"
+                test ! -L "$data"
+                if [ ! -e "$data" ]; then
+                    /usr/bin/install -d -g staff -m 0770 "$data"
+                fi
+                ensure_link "$data" \(shQuote(dataMount))
+                """)
+        }
+
         for share in shares {
             lines.append("ensure_link \(shQuote(share.guestRealPath)) \(shQuote(share.guestPath))")
         }
@@ -190,8 +213,8 @@ private func shQuote(_ value: String) -> String {
 
 #if DEBUG
 extension MacOSSandboxService {
-    static func testingGuestMountBootstrapScript(shares: [MacOSGuestMountMapping.HostPathShare]) -> String {
-        guestMountBootstrapScript(shares: shares)
+    static func testingGuestMountBootstrapScript(shares: [MacOSGuestMountMapping.HostPathShare], dataMount: String? = nil) -> String {
+        guestMountBootstrapScript(shares: shares, dataMount: dataMount)
     }
 }
 #endif

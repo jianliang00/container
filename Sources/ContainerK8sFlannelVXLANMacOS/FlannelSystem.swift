@@ -434,6 +434,7 @@ public struct ContainerKitFlannelNetworkManager: FlannelNetworkManaging {
 }
 
 public protocol FlannelSystemManaging: Sendable {
+    func routeChecks(for family: FlannelForwardingFamily) -> any FlannelSystemManaging
     func inspectUnderlayInterface(_ name: String) throws -> FlannelUnderlayInterface
     func resolveUnderlayInterface(nodeInternalIP: String?) throws -> FlannelUnderlayInterface
     func validateUnderlayRoute(destination: String, interface: String) throws
@@ -448,6 +449,10 @@ public protocol FlannelSystemManaging: Sendable {
 }
 
 extension FlannelSystemManaging {
+    public func routeChecks(for family: FlannelForwardingFamily) -> any FlannelSystemManaging {
+        self
+    }
+
     public func validateIPv6UnderlayRoute(destination: String, interface: String) throws {
         throw FlannelVXLANError.runtime("system manager does not support IPv6 underlay routes")
     }
@@ -469,6 +474,23 @@ public struct FlannelSystemManager: FlannelSystemManaging {
     typealias CommandRunner = @Sendable (_ executable: String, _ arguments: [String]) throws -> String
 
     private let commandRunner: CommandRunner
+    private var ipv4Routes: FlannelRouteTable<FlannelIPv4.CIDR>?
+    private var ipv6Routes: FlannelRouteTable<FlannelIPv6.CIDR>?
+
+    // Only use a snapshot for the positive, read-only path of a single batch.
+    // Missing or ambiguous entries and all mutation checks use live lookups.
+    public func routeChecks(for family: FlannelForwardingFamily) -> any FlannelSystemManaging {
+        let name = family == .ipv4 ? "inet" : "inet6"
+        var checks = FlannelSystemManager(commandRunner: commandRunner)
+        guard let output = try? run("/usr/sbin/netstat", ["-rn", "-W", "-f", name]) else { return checks }
+        switch family {
+        case .ipv4:
+            checks.ipv4Routes = FlannelRouteTable(output, parse: FlannelIPv4.routePrefix)
+        case .ipv6:
+            checks.ipv6Routes = FlannelRouteTable(output, parse: FlannelIPv6.routePrefix)
+        }
+        return checks
+    }
 
     public init() {
         self.commandRunner = Self.runProcess
@@ -510,13 +532,15 @@ public struct FlannelSystemManager: FlannelSystemManaging {
     }
 
     public func validateUnderlayRoute(destination: String, interface: String) throws {
-        guard FlannelIPv4.parseAddress(destination) != nil else {
+        guard let address = FlannelIPv4.parseAddress(destination) else {
             throw FlannelVXLANError.runtime("underlay route destination is not a valid IPv4 address")
         }
         guard interface.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil else {
             throw FlannelVXLANError.runtime("underlay route interface is invalid")
         }
 
+        let host = FlannelIPv4.CIDR(network: address, prefixLength: 32)
+        if ipv4Routes?.confirmsEgress(interface, matching: { $0.contains(host) }) == true { return }
         let output = try run("/sbin/route", ["-n", "get", destination])
         let interfaces = Self.routeInterfaces(in: output)
         guard interfaces.count == 1, let resolvedInterface = interfaces.first else {
@@ -537,6 +561,8 @@ public struct FlannelSystemManager: FlannelSystemManaging {
         }
         try Self.validateInterfaceName(interface, description: "underlay route interface")
 
+        let host = FlannelIPv6.CIDR(network: address, prefixLength: 128)
+        if ipv6Routes?.confirmsEgress(interface, matching: { $0.contains(host) }) == true { return }
         let output = try run("/sbin/route", ["-n", "get", "-inet6", address.string])
         let interfaces = Self.routeInterfaces(in: output)
         guard interfaces.count == 1, let resolvedInterface = interfaces.first else {
@@ -635,6 +661,7 @@ public struct FlannelSystemManager: FlannelSystemManaging {
 
     public func ensureRoute(podCIDR: String, interface: String) throws {
         let canonicalCIDR = try Self.validateManagedRoute(podCIDR: podCIDR, interface: interface)
+        if ipv4Routes?.confirmsExact(canonicalCIDR, interface: interface) == true { return }
         if case .present(let existingInterface) = try exactRouteState(for: canonicalCIDR) {
             guard existingInterface == interface else {
                 throw FlannelVXLANError.runtime(
@@ -701,6 +728,7 @@ public struct FlannelSystemManager: FlannelSystemManaging {
 
     public func ensureIPv6Route(podCIDR: String, interface: String) throws {
         let cidr = try Self.validateManagedIPv6Route(podCIDR: podCIDR, interface: interface)
+        if ipv6Routes?.confirmsExact(cidr, interface: interface) == true { return }
         if let existingInterface = try exactIPv6RouteInterface(for: cidr) {
             guard existingInterface == interface else {
                 throw FlannelVXLANError.runtime(
@@ -881,21 +909,20 @@ public struct FlannelSystemManager: FlannelSystemManaging {
     private static func runProcess(_ executable: String, _ arguments: [String]) throws -> String {
         let process = Process()
         let stdout = Pipe()
-        let stderr = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.standardOutput = stdout
-        process.standardError = stderr
+        process.standardError = stdout
         do {
             try process.run()
         } catch {
             throw FlannelVXLANError.runtime("failed to run \(executable): \(error)")
         }
-        process.waitUntilExit()
+        // A full route table can exceed the pipe buffer.
         let output = stdout.fileHandleForReading.readDataToEndOfFile()
-        let errorOutput = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            let message = String(decoding: errorOutput, as: UTF8.self)
+            let message = String(decoding: output, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             throw FlannelVXLANError.runtime(
                 "\(executable) \(arguments.joined(separator: " ")) failed with status \(process.terminationStatus): \(message)"

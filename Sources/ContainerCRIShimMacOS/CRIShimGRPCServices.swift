@@ -1034,14 +1034,15 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             var sandboxes: [CRIShimSandboxMetadata] = []
             let storedSandboxes = try metadataStore.listSandboxes()
             listedStoppedSandboxes.withLock { $0.formIntersection(storedSandboxes) }
+            let activeIndex = Mutex<CRIShimMetadataStore.ActiveContainerIndex?>(nil)
             sandboxes.reserveCapacity(storedSandboxes.count)
             for metadata in storedSandboxes {
                 let reconciled = try await lifecycleCoordinator.listedMetadata(
                     for: CRIShimLifecycleCoordinator.sandboxKey(metadata.id),
                     read: { try self.metadataStore.sandbox(id: metadata.id) }
                 ) { current in
-                    let hasActiveContainers = try metadataStore.listContainers().contains {
-                        $0.sandboxID == metadata.id && ($0.state == .created || $0.state == .running)
+                    let hasActiveContainers = try activeIndex.withLock {
+                        try metadataStore.hasActiveContainers(sandboxID: current.id, index: &$0)
                     }
                     if hasActiveContainers {
                         _ = listedStoppedSandboxes.withLock { $0.remove(current) }

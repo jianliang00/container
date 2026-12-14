@@ -2800,8 +2800,10 @@ extension MacOSSandboxService {
     private func ensureTemplateArtifacts(for config: ContainerConfiguration, progressUpdate: ProgressUpdateHandler? = nil) async throws {
         if let state = config.macosGuest?.machineState, let digest = state.diskBundleDigest {
             let devices = config.macosGuest?.blockDevices ?? []
-            let native = devices.count == 1 && devices[0].kind.isNativeASIF
-            guard devices.isEmpty || (native && devices[0].path == "active.asif" && devices[0].nativeBasePath == "base.img"),
+            let native = devices.first?.kind.isNativeASIF == true
+            let withData = devices.count == 2 && devices[1].isManagedDataDisk
+            let raw = withData && devices[0].kind == .runtimeDiskImage && devices[0].path == "Disk.img"
+            guard devices.isEmpty || raw || (native && (devices.count == 1 || withData) && devices[0].path == "active.asif" && devices[0].nativeBasePath == "base.img"),
                 state.restoreStateID == nil, let generation = state.storageGeneration
             else {
                 throw ContainerizationError(.invalidArgument, message: "disk bundle import requires local disk and cold restore")
@@ -2826,7 +2828,7 @@ extension MacOSSandboxService {
         }
         if config.macosGuest?.blockDevices.contains(where: { $0.kind.isNativeASIF }) == true {
             let devices = config.macosGuest?.blockDevices ?? []
-            guard MacOSNativeDisk.available, devices.count == 1,
+            guard MacOSNativeDisk.available, devices.count == 1 || (devices.count == 2 && devices[1].isManagedDataDisk),
                 devices[0].path == "active.asif", devices[0].nativeBasePath == "base.img",
                 !devices[0].readOnly, devices[0].exportName == nil, devices[0].synchronizationMode == .full
             else {

@@ -220,6 +220,12 @@ public struct ContainerConfiguration: Sendable, Codable {
             /// Oldest-to-newest immutable layers for nativeASIFChain only.
             public var nativeParentPaths: [String]?
             public var exportName: String?
+            /// Guest path for the optional, separately managed APFS volume.
+            public var dataMount: String?
+
+            public var isManagedDataDisk: Bool {
+                kind == .nbdUnixSocket && identifier == "data" && dataMount != nil && !readOnly && synchronizationMode == .full
+            }
             public var readOnly: Bool
             public var timeoutSeconds: Double
             public var synchronizationMode: SynchronizationMode

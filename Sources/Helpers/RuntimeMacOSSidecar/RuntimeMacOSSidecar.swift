@@ -1147,7 +1147,7 @@ actor MacOSSidecarService {
                 .init(
                     identifier: device.identifier, readOnly: false, synchronizationMode: "full",
                     connectionCount: vm == nil ? 0 : 1, nativeParentCount: paths.parents.count)
-            ]
+            ] + nbdObservers.map { $0.status() }
         }
         return nbdObservers.map { $0.status() }
     }

@@ -477,6 +477,37 @@ private func owner(_ url: URL) throws -> uid_t {
 }
 
 extension CRIShimMachineStateMappingTests {
+    @Test(arguments: ["local-disk", "native-asif"])
+    func localRootWithManagedDataVolume(kind: String) throws {
+        let roots = try MachineStateTestRoots()
+        defer { roots.remove() }
+        var policy = roots.config
+        policy.localDiskEnabled = true
+        policy.nativeASIFEnabled = true
+        var annotations = [
+            CRIShimMachineStateAnnotation.enabled: "true",
+            CRIShimMachineStateAnnotation.persistenceID: "workload-42",
+            CRIShimMachineStateAnnotation.storageGeneration: "1",
+            CRIShimMachineStateAnnotation.storageKind: kind,
+            CRIShimMachineStateAnnotation.dataMount: "/Users/Shared/workspace",
+        ]
+        let path = roots.nbdRoot.appendingPathComponent("workload-42-data.sock").path
+        let listener = try MachineStateUnixListener(path: path, expectedConnections: 1)
+        defer { listener.close() }
+        let mapping = try makeCRIShimMachineStateMapping(annotations: annotations, nodeConfig: policy, nativeASIFAvailable: true)
+        #expect(listener.wait() == .success)
+        #expect(mapping.blockDevices.map(\.identifier) == ["root", "data"])
+        #expect(mapping.blockDevices[0].kind == (kind == "native-asif" ? .nativeASIFOverlay : .runtimeDiskImage))
+        #expect(mapping.blockDevices[1].path == path)
+        #expect(mapping.blockDevices[1].isManagedDataDisk)
+        for invalid in ["/etc", "/Users/Shared/..", "/Users/Shared/x/y", "/Users/Shared/"] {
+            annotations[CRIShimMachineStateAnnotation.dataMount] = invalid
+            #expect(throws: (any Error).self) {
+                try makeCRIShimMachineStateMapping(annotations: annotations, nodeConfig: policy, nativeASIFAvailable: true)
+            }
+        }
+    }
+
     @Test
     func localDiskRequiresNodePolicyAndRestoresWithoutNBD() throws {
         let roots = try MachineStateTestRoots()

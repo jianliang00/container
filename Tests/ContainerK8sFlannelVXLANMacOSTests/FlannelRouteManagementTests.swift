@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 import Foundation
+import Synchronization
 import Testing
 
 @testable import ContainerK8sFlannelVXLANMacOS
@@ -243,6 +244,104 @@ struct FlannelRouteManagementTests {
             try manager.ensureIPv6Route(podCIDR: "::/0", interface: "utun6")
         }
         #expect(script.isExhausted)
+    }
+
+    @Test
+    func routeBatchesReuseOnlyUnambiguousMatches() throws {
+        let commands = Mutex<[[String]]>([])
+        let manager = FlannelSystemManager { executable, arguments in
+            commands.withLock { $0.append(arguments) }
+            guard executable == "/usr/sbin/netstat" else { throw FlannelVXLANError.runtime("unexpected live lookup") }
+            if arguments.last == "inet" {
+                return """
+                    Routing tables
+
+                    Internet:
+                    Destination Gateway Flags Netif Expire
+                    default 192.0.2.1 UGScg en0
+                    192.0.2/24 link#4 UCS en0
+                    10.244/24 link#12 USc utun4
+                    10.244.1/24 link#12 USc utun4
+                    """
+            }
+            return """
+                Internet6:
+                Destination Gateway Flags Netif Expire
+                default fe80::1 UGcg en0
+                default fe80::%utun1 UGcIg utun1
+                fe80::%en0/64 link#4 UcI en0
+                fd42:10:244:8::/64 link#42 USc utun6
+                """
+        }
+        let v4 = manager.routeChecks(for: .ipv4)
+        let v6 = manager.routeChecks(for: .ipv6)
+        for i in 1...64 {
+            try v4.validateUnderlayRoute(destination: "192.0.2.\(i)", interface: "en0")
+            try v6.validateIPv6UnderlayRoute(destination: "2001:db8::\(i)", interface: "en0")
+        }
+        try v4.ensureRoute(podCIDR: "10.244.0.0/24", interface: "utun4")
+        try v4.ensureRoute(podCIDR: "10.244.1.0/24", interface: "utun4")
+        try v6.ensureIPv6Route(podCIDR: "fd42:10:244:8::/64", interface: "utun6")
+        #expect(commands.withLock { $0 } == [["-rn", "-W", "-f", "inet"], ["-rn", "-W", "-f", "inet6"]])
+    }
+
+    @Test
+    func ambiguousEgressAndChangedBatchesUseCurrentRoutes() throws {
+        let table = Mutex("default link#1 UG en0")
+        let manager = FlannelSystemManager { executable, _ in
+            if executable == "/usr/sbin/netstat" { return table.withLock { $0 } }
+            return "interface: en1"
+        }
+        try manager.routeChecks(for: .ipv4).validateUnderlayRoute(destination: "192.0.2.3", interface: "en0")
+        for route in ["192.0.2/24 link#2 USc en1", "192.0.2.3 link#2 UHI en1", "invalid"] {
+            table.withLock { $0 = "default link#1 UG en0\n" + route }
+            #expect(throws: FlannelVXLANError.self) {
+                try manager.routeChecks(for: .ipv4).validateUnderlayRoute(destination: "192.0.2.3", interface: "en0")
+            }
+        }
+    }
+
+    @Test
+    func failedSnapshotRefreshDoesNotReusePreviousBatch() throws {
+        let calls = Mutex(0)
+        let manager = FlannelSystemManager { executable, _ in
+            if executable == "/sbin/route" { return "interface: en1" }
+            let count = calls.withLock {
+                $0 += 1
+                return $0
+            }
+            guard count == 1 else { throw FlannelVXLANError.runtime("no snapshot") }
+            return "default link#1 UG en0"
+        }
+        let first = manager.routeChecks(for: .ipv4)
+        try first.validateUnderlayRoute(destination: "192.0.2.3", interface: "en0")
+        #expect(throws: FlannelVXLANError.self) {
+            try first.routeChecks(for: .ipv4).validateUnderlayRoute(destination: "192.0.2.3", interface: "en0")
+        }
+    }
+
+    @Test
+    func broaderSnapshotDoesNotSuppressRepairOrLiveVerification() throws {
+        let script = RouteCommandScript([
+            .get(Self.broaderRoute(interface: "utun4")), .add(), .get(Self.exactRoute(interface: "en0")),
+        ])
+        let manager = FlannelSystemManager { executable, args in
+            if executable == "/usr/sbin/netstat" { return "10.250/16 link#42 USc utun4" }
+            return try script.run(executable, args)
+        }
+        #expect(throws: FlannelVXLANError.self) {
+            try manager.routeChecks(for: .ipv4).ensureRoute(podCIDR: "10.250.8.0/24", interface: "utun4")
+        }
+        #expect(script.isExhausted)
+    }
+
+    @Test
+    func duplicateIPv6EntriesNeverCountAsAnOwnedRoute() throws {
+        let routes = Self.ipv6Routes(interface: "utun6") + "fd42:10:244:8::/64 link#12 USc en0\n"
+        let manager = FlannelSystemManager { _, _ in routes }
+        #expect(throws: FlannelVXLANError.self) {
+            try manager.routeChecks(for: .ipv6).ensureIPv6Route(podCIDR: "fd42:10:244:8::/64", interface: "utun6")
+        }
     }
 
     private static func ipv6Routes(interface: String? = nil) -> String {

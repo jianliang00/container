@@ -715,8 +715,8 @@ private func shouldPreserveExitCode(_ current: Int32?, over incoming: Int32?) ->
 public final class CRIShimMetadataStore: @unchecked Sendable {
     public let rootURL: URL
     private let lock = NSLock()
-    private let sandboxStore: CRIShimEntityStore<CRIShimSandboxMetadata>
-    private let containerStore: CRIShimEntityStore<CRIShimContainerMetadata>
+    private var sandboxStore: CRIShimEntityStore<CRIShimSandboxMetadata>
+    private var containerStore: CRIShimEntityStore<CRIShimContainerMetadata>
 
     public init(rootURL: URL, fileManager: FileManager = .default) throws {
         self.rootURL = rootURL
@@ -761,6 +761,25 @@ public final class CRIShimMetadataStore: @unchecked Sendable {
     public func listContainers() throws -> [CRIShimContainerMetadata] {
         try withLock {
             try containerStore.list()
+        }
+    }
+
+    struct ActiveContainerIndex: Sendable {
+        fileprivate let revision: UInt64
+        fileprivate let sandboxIDs: Set<String>
+    }
+
+    // A list may yield between sandboxes. Revalidate its index after acquiring
+    // each sandbox's lifecycle key, including after a container exit or removal.
+    func hasActiveContainers(sandboxID: String, index: inout ActiveContainerIndex?) throws -> Bool {
+        try withLock {
+            if let index, index.revision == containerStore.revision {
+                return index.sandboxIDs.contains(sandboxID)
+            }
+            let containers = try containerStore.list()
+            let ids = Set(containers.lazy.filter { $0.state == .created || $0.state == .running }.map(\.sandboxID))
+            index = ActiveContainerIndex(revision: containerStore.revision, sandboxIDs: ids)
+            return ids.contains(sandboxID)
         }
     }
 
@@ -867,7 +886,18 @@ private struct CRIShimEntityStore<T: Codable & Identifiable<String> & Sendable> 
     let encoder: JSONEncoder
     let decoder: JSONDecoder
 
-    func list() throws -> [T] {
+    private(set) var revision: UInt64 = 0
+    private var decoded: [String: (file: stat, entity: T)] = [:]
+
+    init(rootURL: URL, kind: CRIShimMetadataKind, fileManager: FileManager, encoder: JSONEncoder, decoder: JSONDecoder) {
+        self.rootURL = rootURL
+        self.kind = kind
+        self.fileManager = fileManager
+        self.encoder = encoder
+        self.decoder = decoder
+    }
+
+    mutating func list() throws -> [T] {
         let entries = try fileManager.contentsOfDirectory(
             at: rootURL,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -878,14 +908,10 @@ private struct CRIShimEntityStore<T: Codable & Identifiable<String> & Sendable> 
             guard (try? entryURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
                 continue
             }
-            let metadataURL = entityMetadataURL(id: entryURL.lastPathComponent)
-            guard fileManager.fileExists(atPath: metadataURL.path) else {
-                continue
-            }
             do {
-                let data = try Data(contentsOf: metadataURL)
-                let entity = try decoder.decode(T.self, from: data)
-                entities.append(entity)
+                if let entity = try retrieve(id: entryURL.lastPathComponent) {
+                    entities.append(entity)
+                }
             } catch {
                 throw CRIShimMetadataStoreError.corruptedEntry(
                     kind: kind,
@@ -894,31 +920,55 @@ private struct CRIShimEntityStore<T: Codable & Identifiable<String> & Sendable> 
                 )
             }
         }
+        if decoded.count > entities.count {
+            let listed = Set(entries.map(\.lastPathComponent))
+            decoded = decoded.filter { listed.contains($0.key) }
+        }
         return entities
     }
 
-    func retrieve(id: String) throws -> T? {
-        let metadataURL = entityMetadataURL(id: id)
-        guard fileManager.fileExists(atPath: metadataURL.path) else {
+    mutating func retrieve(id: String) throws -> T? {
+        let url = entityMetadataURL(id: id)
+        var file = stat()
+        guard stat(url.path, &file) == 0 else {
+            let code = errno
+            decoded[id] = nil
+            guard code == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
             return nil
         }
-        let data = try Data(contentsOf: metadataURL)
-        return try decoder.decode(T.self, from: data)
+        // Writes replace metadata.json atomically. Check the inode as well as
+        // timestamps so another store's replacement cannot reuse a stale value.
+        if let cached = decoded[id], cached.file.st_dev == file.st_dev, cached.file.st_ino == file.st_ino,
+            cached.file.st_size == file.st_size,
+            cached.file.st_mtimespec.tv_sec == file.st_mtimespec.tv_sec,
+            cached.file.st_mtimespec.tv_nsec == file.st_mtimespec.tv_nsec,
+            cached.file.st_ctimespec.tv_sec == file.st_ctimespec.tv_sec,
+            cached.file.st_ctimespec.tv_nsec == file.st_ctimespec.tv_nsec
+        {
+            return cached.entity
+        }
+        let entity = try decoder.decode(T.self, from: Data(contentsOf: url))
+        decoded[id] = (file, entity)
+        return entity
     }
 
-    func upsert(_ entity: T) throws {
+    mutating func upsert(_ entity: T) throws {
         let entityURL = entityURL(id: entity.id)
         try fileManager.createDirectory(at: entityURL, withIntermediateDirectories: true)
         let data = try encoder.encode(entity)
         try data.write(to: entityMetadataURL(id: entity.id), options: .atomic)
+        decoded[entity.id] = nil
+        revision &+= 1
     }
 
-    func delete(id: String) throws {
+    mutating func delete(id: String) throws {
         let entityURL = entityURL(id: id)
         guard fileManager.fileExists(atPath: entityURL.path) else {
             throw CRIShimMetadataStoreError.notFound(kind: kind, id: id)
         }
         try fileManager.removeItem(at: entityURL)
+        decoded[id] = nil
+        revision &+= 1
         try synchronize()
     }
 

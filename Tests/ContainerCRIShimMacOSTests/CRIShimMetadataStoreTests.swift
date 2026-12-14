@@ -333,6 +333,53 @@ struct CRIShimMetadataStoreTests {
         #expect(stored.updatedAt == now)
     }
 
+    @Test
+    func activeIndexTracksWritesBetweenSandboxObservations() throws {
+        let rootURL = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let store = try CRIShimMetadataStore(rootURL: rootURL)
+        let container = makeContainer(state: .created, createdAt: Date(timeIntervalSince1970: 1_700_000_000))
+        var index: CRIShimMetadataStore.ActiveContainerIndex?
+        func active() throws -> Bool {
+            try store.hasActiveContainers(sandboxID: container.sandboxID, index: &index)
+        }
+        #expect(try !active())
+        try store.upsertContainer(container)
+        #expect(try active())
+        #expect(try !store.hasActiveContainers(sandboxID: "another", index: &index))
+        _ = try store.updateContainer(id: container.id) {
+            $0.recordRuntimeExit(code: 0, at: Date(), observedAt: Date())
+        }
+        #expect(try !active())
+        try store.deleteContainer(id: container.id)
+        try store.upsertContainer(container)
+        #expect(try active())
+        try store.deleteContainer(id: container.id)
+        #expect(try !active())
+    }
+
+    @Test
+    func cachedReadsNoticeReplacementCorruptionAndRemoval() throws {
+        let rootURL = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let store = try CRIShimMetadataStore(rootURL: rootURL)
+        let other = try CRIShimMetadataStore(rootURL: rootURL)
+        let running = makeContainer(state: .running, createdAt: Date(timeIntervalSince1970: 1_700_000_000))
+        try store.upsertContainer(running)
+        #expect(try store.listContainers() == [running])
+        #expect(try store.container(id: running.id) == running)
+        _ = try other.updateContainer(id: running.id) {
+            $0.recordRuntimeExit(code: 7, at: Date(), observedAt: Date())
+        }
+        #expect(try store.container(id: running.id)?.exitCode == 7)
+        let url = rootURL.appendingPathComponent("containers/\(running.id)/metadata.json")
+        try Data("broken".utf8).write(to: url)
+        #expect(throws: CRIShimMetadataStoreError.self) { try store.listContainers() }
+        try other.deleteContainer(id: running.id)
+        #expect(try store.listContainers().isEmpty)
+        #expect(try store.container(id: running.id) == nil)
+    }
+
     private func makeContainer(
         state: CRIShimContainerMetadata.State,
         createdAt: Date

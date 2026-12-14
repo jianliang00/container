@@ -556,8 +556,12 @@ public actor FlannelVXLANController {
                 "Node InternalIP \(nodeIP) does not match \(underlay.name) address \(underlay.ipv4Address)"
             )
         }
-        for publicIP in Set(compilation.peers.map(\.publicIP)).sorted() {
-            try system.validateUnderlayRoute(destination: publicIP, interface: underlay.name)
+        let destinations = Set(compilation.peers.map(\.publicIP))
+        if !destinations.isEmpty {
+            let checks = system.routeChecks(for: .ipv4)
+            for destination in destinations.sorted() {
+                try checks.validateUnderlayRoute(destination: destination, interface: underlay.name)
+            }
         }
         let mtu = try networkConfig.backend.innerMTU(underlayMTU: underlay.mtu)
         guard (576...9_000).contains(mtu) else {
@@ -942,8 +946,12 @@ public actor FlannelVXLANController {
                 "calculated inner MTU \(mtu) exceeds the IPv6 VXLAN limit \(maximumIPv6InnerMTU) for underlay MTU \(underlay.mtu); set Backend.MTU to \(maximumBackendMTU) or lower so the shared inner MTU accounts for 70-byte IPv6 VXLAN overhead"
             )
         }
-        for publicIPv6 in Set(peers.map(\.publicIPv6)).sorted() {
-            try system.validateIPv6UnderlayRoute(destination: publicIPv6, interface: underlay.name)
+        let destinations = Set(peers.map(\.publicIPv6))
+        if !destinations.isEmpty {
+            let checks = system.routeChecks(for: .ipv6)
+            for destination in destinations.sorted() {
+                try checks.validateIPv6UnderlayRoute(destination: destination, interface: underlay.name)
+            }
         }
 
         try forwardingManager.ensureEnabled(.ipv6)
@@ -1040,8 +1048,10 @@ public actor FlannelVXLANController {
             try system.removeRoute(podCIDR: podCIDR, interface: interface)
             installedRoutes.remove(podCIDR)
         }
+        guard !desired.isEmpty else { return }
+        let checks = system.routeChecks(for: .ipv4)
         for podCIDR in desired.sorted() {
-            try system.ensureRoute(podCIDR: podCIDR, interface: interface)
+            try checks.ensureRoute(podCIDR: podCIDR, interface: interface)
             installedRoutes.insert(podCIDR)
         }
     }
@@ -1051,8 +1061,10 @@ public actor FlannelVXLANController {
             try system.removeIPv6Route(podCIDR: podCIDR, interface: interface)
             installedIPv6Routes.remove(podCIDR)
         }
+        guard !desired.isEmpty else { return }
+        let checks = system.routeChecks(for: .ipv6)
         for podCIDR in desired.sorted() {
-            try system.ensureIPv6Route(podCIDR: podCIDR, interface: interface)
+            try checks.ensureIPv6Route(podCIDR: podCIDR, interface: interface)
             installedIPv6Routes.insert(podCIDR)
         }
     }

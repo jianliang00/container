@@ -2219,8 +2219,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
     }
 
     private func findOptionalImage(reference: String) async throws -> CRIShimImageRecord? {
-        let images = try await imageManager.listImages()
-        return images.first(where: { $0.matches(reference: reference) })
+        try await imageManager.listImages(matching: reference, protectedReferences: []).first
     }
 }
 
@@ -2326,8 +2325,9 @@ public final class CRIShimImageServiceProvider: Runtime_V1_ImageServiceAsyncProv
     ) async throws -> Runtime_V1_ListImagesResponse {
         try await handlerLogger.handle(operation: CRIImageOperation.listImages.rawValue) {
             var response = Runtime_V1_ListImagesResponse()
-            let images = try await pinCRIInfrastructureImages(imageManager.listImages(), protectedReferences: protection.references())
-            response.images = filteredImages(images, request: request).map(makeCRIImage)
+            let reference = request.hasFilter && request.filter.hasImage ? try? CRIShimImageReference.resolve(request.filter.image) : nil
+            let images = try await imageManager.listImages(matching: reference, protectedReferences: protection.references())
+            response.images = images.map(makeCRIImage)
             return response
         }
     }
@@ -2395,8 +2395,7 @@ public final class CRIShimImageServiceProvider: Runtime_V1_ImageServiceAsyncProv
     }
 
     private func findImage(reference: String) async throws -> CRIShimImageRecord {
-        let images = try await pinCRIInfrastructureImages(imageManager.listImages(), protectedReferences: protection.references())
-        guard let image = images.first(where: { $0.matches(reference: reference) }) else {
+        guard let image = try await imageManager.listImages(matching: reference, protectedReferences: protection.references()).first else {
             throw CRIShimError.notFound("image not found: \(reference)")
         }
         return image
@@ -2680,21 +2679,6 @@ private func makeRuntimeHandler(name: String) -> Runtime_V1_RuntimeHandler {
     handler.name = name
     handler.features = Runtime_V1_RuntimeHandlerFeatures()
     return handler
-}
-
-private func filteredImages(
-    _ images: [CRIShimImageRecord],
-    request: Runtime_V1_ListImagesRequest
-) -> [CRIShimImageRecord] {
-    guard request.hasFilter, request.filter.hasImage else {
-        return images
-    }
-
-    guard let reference = try? CRIShimImageReference.resolve(request.filter.image) else {
-        return images
-    }
-
-    return images.filter { $0.matches(reference: reference) }
 }
 
 private func makeCRIImage(_ image: CRIShimImageRecord) -> Runtime_V1_Image {

@@ -252,6 +252,8 @@ struct CRIShimImageServiceTests {
 
         let record = try await CRIShimImageRecord.resolve(image: image)
 
+        #expect(await store.reads.count(for: indexDigest) == 1)
+        #expect(await store.reads.count(for: manifestDigest) == 1)
         #expect(try await image.manifest(for: platform).annotations == workloadAnnotations)
         #expect(record.size == 13_312)
         #expect(record.annotations[MacOSImageContract.roleAnnotation] == MacOSImageRole.workload.rawValue)
@@ -279,6 +281,65 @@ struct CRIShimImageServiceTests {
         #expect(runtimeManagedFilesystemUsedBytes(usage) == 1500)
     }
 
+    @Test
+    func filteredInventoryPinsAliasesWithoutReadingUnrelatedContent() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let index = try Self.writeJSON(Index(manifests: []), named: "index", in: directory)
+        let store = MockContentStore(entries: ["sha256:shared": index])
+        func image(_ name: String, digest: String = "sha256:shared") -> ClientImage {
+            let descriptor = Descriptor(mediaType: MediaTypes.index, digest: digest, size: 80, annotations: ["name": name])
+            return ClientImage(description: ImageDescription(reference: name, descriptor: descriptor), contentStore: store)
+        }
+        let images = [image("unrelated", digest: "sha256:missing"), image("protected"), image("wanted")]
+        let match = try await ContainerKitCRIShimImageManager.resolve(images, matching: "wanted", protectedReferences: ["protected"])
+        #expect(match.map(\.reference) == ["wanted"])
+        #expect(match.first?.pinned == true)
+        #expect(match.first?.annotations == ["name": "wanted"])
+        #expect(await store.reads.count(for: "sha256:missing") == 0)
+        #expect(await store.reads.count(for: "sha256:shared") == 1)
+
+        let miss = try await ContainerKitCRIShimImageManager.resolve(images, matching: "absent", protectedReferences: [])
+        #expect(miss.isEmpty)
+        #expect(await store.reads.count(for: "sha256:shared") == 1)
+        await #expect(throws: (any Error).self) {
+            try await ContainerKitCRIShimImageManager.resolve(images, matching: "unrelated", protectedReferences: [])
+        }
+
+        let aliases = (0..<10).map { image("alias-\($0)") }
+        let all = try await ContainerKitCRIShimImageManager.resolve(aliases, matching: nil, protectedReferences: [])
+        #expect(all.map(\.reference) == aliases.map(\.reference))
+        #expect(all.allSatisfy { !$0.pinned && $0.annotations["name"] == $0.reference })
+    }
+
+    @Test
+    func imageDetailsKeepSizeFromFirstAvailablePlatformAndAnnotationsFromDarwin() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let linux = Descriptor(mediaType: MediaTypes.imageManifest, digest: "linux", size: 100, platform: Platform(arch: "arm64", os: "linux"))
+        let darwin = Descriptor(
+            mediaType: MediaTypes.imageManifest, digest: "darwin", size: 200,
+            annotations: ["precedence": "descriptor"], platform: Platform(arch: "arm64", os: "darwin"))
+        let config = Descriptor(mediaType: MediaTypes.imageConfig, digest: "config", size: 15)
+        let store = MockContentStore(entries: [
+            "index": try Self.writeJSON(Index(manifests: [linux, darwin]), named: "index", in: directory),
+            "linux": try Self.writeJSON(Manifest(config: config, layers: []), named: "linux", in: directory),
+            "darwin": try Self.writeJSON(
+                Manifest(config: config, layers: [], annotations: ["os": "darwin", "precedence": "manifest"]), named: "darwin", in: directory),
+        ])
+        let descriptor = Descriptor(mediaType: MediaTypes.index, digest: "index", size: 20, annotations: ["os": "index"])
+        let image = ClientImage(description: ImageDescription(reference: "multi", descriptor: descriptor), contentStore: store)
+        let record = try await CRIShimImageRecord.resolve(image: image)
+        #expect(record.size == 115)
+        #expect(record.annotations == ["os": "darwin", "precedence": "descriptor"])
+        for digest in ["index", "darwin", "linux"] {
+            #expect(await store.reads.count(for: digest) == 1)
+        }
+    }
+
     private static func writeJSON<T: Encodable>(
         _ value: T,
         named name: String,
@@ -289,10 +350,19 @@ struct CRIShimImageServiceTests {
         return url
     }
 
+    private actor Reads {
+        private var counts: [String: Int] = [:]
+
+        func record(_ digest: String) { counts[digest, default: 0] += 1 }
+        func count(for digest: String) -> Int { counts[digest, default: 0] }
+    }
+
     private struct MockContentStore: ContentStore {
+        let reads = Reads()
         let entries: [String: URL]
 
         func get(digest: String) async throws -> Content? {
+            await reads.record(digest)
             guard let path = entries[digest] else {
                 return nil
             }

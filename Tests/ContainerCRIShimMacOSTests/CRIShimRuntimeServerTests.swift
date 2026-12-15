@@ -2805,6 +2805,37 @@ struct CRIShimRuntimeServerTests {
         await shutdown(group)
     }
 
+    @Test(arguments: ["v4.channel.k8s.io", "v5.channel.k8s.io"], [Int32(0), 17])
+    func execWebSocketClosesNormallyAfterExitStatus(protocolName: String, exitCode: Int32) async throws {
+        let runtime = RecordingRuntimeManager(
+            execSyncResult: ExecSyncResult(exitCode: 0, stdout: Data(), stderr: Data())
+        )
+        runtime.streamExecExitCode = exitCode
+        try await withStreamingServer(runtimeManager: runtime) { server in
+            let url = try await server.registerExecURL(
+                CRIShimExecStreamingInvocation(
+                    containerID: "sandbox-1",
+                    workloadID: "container-1",
+                    configuration: ProcessConfiguration(executable: "/bin/sh", arguments: ["-c", "exit \(exitCode)"], environment: []),
+                    stdin: false, stdout: true, stderr: true, tty: false
+                ))
+            let connection = try await TestRawWebSocketConnection(url: url, protocolName: protocolName)
+            defer { connection.closeTransport() }
+
+            let status = try await connection.readServerFrame()
+            #expect(status.opcode == 0x02)
+            #expect(status.payload.first == 3)
+            let body = try #require(try JSONSerialization.jsonObject(with: status.payload.dropFirst()) as? [String: Any])
+            #expect(body["status"] as? String == (exitCode == 0 ? "Success" : "Failure"))
+            if exitCode != 0 {
+                let details = try #require(body["details"] as? [String: Any])
+                let causes = try #require(details["causes"] as? [[String: String]])
+                #expect(causes.first?["message"] == String(exitCode))
+            }
+            try await connection.expectNormalClose()
+        }
+    }
+
     @Test
     func execStreamingTimeoutKillsIdleProcess() async throws {
         let socketPath = "/tmp/cri-shim-timeout-\(UUID().uuidString.prefix(8)).sock"
@@ -2913,11 +2944,8 @@ struct CRIShimRuntimeServerTests {
         execRequest.stdout = true
         execRequest.tty = true
         let exec = try await client.exec(execRequest)
-        let execTask = try makeWebSocketTask(
-            from: exec.url,
-            protocols: ["v5.channel.k8s.io"]
-        )
-        try await resumeWebSocketTask(execTask)
+        let connection = try await TestRawWebSocketConnection(url: exec.url, protocolName: "v5.channel.k8s.io")
+        defer { connection.closeTransport() }
 
         let process = try await waitForValue(description: "stream exec process") {
             runtimeManager.streamExecProcesses["sandbox-1"]
@@ -2926,12 +2954,14 @@ struct CRIShimRuntimeServerTests {
             process.started
         }
 
-        let timeoutStatus = try await receiveBinaryMessage(from: execTask)
+        let timeoutStatus = try await connection.readServerFrame().payload
         #expect(timeoutStatus.first == 3)
         #expect(
             String(decoding: timeoutStatus.dropFirst(), as: UTF8.self)
                 .contains("timed out due to inactivity")
         )
+
+        try await connection.expectNormalClose()
 
         try await waitForCondition(description: "stream exec process kill") {
             process.killSignals == [Int32(SIGTERM)]
@@ -6449,6 +6479,7 @@ private final class RecordingStreamingProcess: CRIShimStreamingProcess, @uncheck
     let stdout: FileHandle?
     let stderr: FileHandle?
     private let stateLock = NSLock()
+    private let exitCode: Int32
     private let rejectsResizeBeforeStart: Bool
     private var hasStarted = false
     private var hasReceivedStart = false
@@ -6484,12 +6515,14 @@ private final class RecordingStreamingProcess: CRIShimStreamingProcess, @uncheck
         stdin: FileHandle?,
         stdout: FileHandle?,
         stderr: FileHandle?,
+        exitCode: Int32 = 0,
         waitsForStartPermission: Bool = false,
         rejectsResizeBeforeStart: Bool = false
     ) {
         self.stdin = stdin
         self.stdout = stdout
         self.stderr = stderr
+        self.exitCode = exitCode
         self.rejectsResizeBeforeStart = rejectsResizeBeforeStart
         self.startPermitted = !waitsForStartPermission
     }
@@ -6538,7 +6571,7 @@ private final class RecordingStreamingProcess: CRIShimStreamingProcess, @uncheck
 
             try? stdout?.close()
             try? stdin?.close()
-            return Int32(0)
+            return self.exitCode
         }
         let shouldCancel = stateLock.withLock { () -> Bool in
             hasStarted = true
@@ -6996,6 +7029,7 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
     var inspectWorkloadError: (any Error)?
     var inspectWorkloadResults: [String: [WorkloadSnapshot?]] = [:]
     var inspectWorkloadHook: (@Sendable () async -> Void)?
+    var streamExecExitCode: Int32 = 0
     var streamExecWaitsForStartPermission = false
     var streamExecRejectsResizeBeforeStart = false
     var createSandboxHook: (@Sendable () throws -> Void)?
@@ -7394,6 +7428,7 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
             stdin: stdio[0],
             stdout: stdio[1],
             stderr: stdio[2],
+            exitCode: streamExecExitCode,
             waitsForStartPermission: streamExecWaitsForStartPermission,
             rejectsResizeBeforeStart: streamExecRejectsResizeBeforeStart
         )
@@ -8002,6 +8037,18 @@ private func withSPDYPortForwardServer(
     ports: [UInt32],
     body: (String) async throws -> Void
 ) async throws {
+    try await withStreamingServer(runtimeManager: runtimeManager) { server in
+        let url = try await server.registerPortForwardURL(
+            CRIShimPortForwardInvocation(sandboxID: "sandbox-1", ports: ports)
+        )
+        try await body(url)
+    }
+}
+
+private func withStreamingServer(
+    runtimeManager: RecordingRuntimeManager,
+    body: (CRIShimStreamingServer) async throws -> Void
+) async throws {
     let config = try JSONDecoder().decode(CRIShimConfig.self, from: Data(validConfigJSON.utf8))
     let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
     let server = CRIShimStreamingServer(
@@ -8018,10 +8065,7 @@ private func withSPDYPortForwardServer(
     }
 
     do {
-        let url = try await server.registerPortForwardURL(
-            CRIShimPortForwardInvocation(sandboxID: "sandbox-1", ports: ports)
-        )
-        try await body(url)
+        try await body(server)
         await server.stop()
         await shutdown(group)
     } catch {
@@ -8259,6 +8303,12 @@ private final class TestRawWebSocketConnection: @unchecked Sendable {
         try await performBlockingIO(on: ioQueue) { [self] in
             try readServerFrameBlocking()
         }
+    }
+
+    func expectNormalClose() async throws {
+        let close = try await readServerFrame()
+        #expect(close.opcode == 0x08)
+        #expect(close.payload == Data([0x03, 0xE8]))  // 1000 (normal closure)
     }
 
     private func readServerFrameBlocking() throws -> TestRawWebSocketFrame {

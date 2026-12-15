@@ -3313,10 +3313,13 @@ private final class CRIShimStreamingWebSocketHandler: ChannelDuplexHandler, Remo
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let frame = unwrapInboundIn(data)
         guard !terminalCloseSnapshot() else {
+            if frame.opcode == .connectionClose {
+                context.close(promise: nil)
+            }
             return
         }
-        let frame = unwrapInboundIn(data)
         recordActivity()
 
         switch frame.opcode {
@@ -3910,13 +3913,7 @@ private final class CRIShimStreamingWebSocketHandler: ChannelDuplexHandler, Remo
         }
 
         await cleanup(killProcess: false)
-        if !payload.isEmpty {
-            writeBinaryMessageBestEffortAndClose(stream: 3, payload: payload)
-        } else if let closePayload = makeWebSocketClosePayload() {
-            writeFrameBestEffortAndClose(opcode: .connectionClose, payload: closePayload)
-        } else {
-            channel?.close(promise: nil)
-        }
+        writeNormalClose(execStatus: payload)
     }
 
     private func sendPortForwardError(
@@ -3931,28 +3928,16 @@ private final class CRIShimStreamingWebSocketHandler: ChannelDuplexHandler, Remo
         guard beginTerminalClose() else {
             return
         }
-        let execFailureFrame: (stream: UInt8, payload: Data)?
-        switch sessionStateSnapshot() {
-        case .exec(let state):
-            let payload =
-                if state.protocolVersion.supportsStructuredExitStatus {
-                    makeStructuredExecFailureStatus(message: message)
-                } else {
-                    Data(message.utf8)
-                }
-            execFailureFrame = payload.isEmpty ? nil : (3, payload)
-        case .portForward, .none:
-            execFailureFrame = nil
-        }
+        let state = sessionStateSnapshot()
         await cleanup(killProcess: true)
-        if let execFailureFrame {
-            writeBinaryMessageBestEffortAndClose(
-                stream: execFailureFrame.stream,
-                payload: execFailureFrame.payload
-            )
-        } else {
+        guard case .exec(let exec) = state else {
             channel?.close(promise: nil)
+            return
         }
+        let payload =
+            exec.protocolVersion.supportsStructuredExitStatus
+            ? makeStructuredExecFailureStatus(message: message) : Data(message.utf8)
+        writeNormalClose(execStatus: payload)
     }
 
     private func closeWebSocket(killProcess: Bool) async {
@@ -3960,11 +3945,7 @@ private final class CRIShimStreamingWebSocketHandler: ChannelDuplexHandler, Remo
             return
         }
         await cleanup(killProcess: killProcess)
-        if let closePayload = makeWebSocketClosePayload() {
-            writeFrameBestEffortAndClose(opcode: .connectionClose, payload: closePayload)
-        } else {
-            channel?.close(promise: nil)
-        }
+        writeNormalClose()
     }
 
     private func cleanup(killProcess: Bool) async {
@@ -4258,37 +4239,28 @@ private final class CRIShimStreamingWebSocketHandler: ChannelDuplexHandler, Remo
         recordActivity()
     }
 
-    private func writeBinaryMessageBestEffortAndClose(
-        stream: UInt8,
-        payload: Data
-    ) {
-        guard let buffer = makeFramePayload(stream: stream, payload: payload) else {
-            channel?.close(promise: nil)
-            return
-        }
-        writeFrameBestEffortAndClose(opcode: .binary, payload: buffer)
-    }
-
-    private func writeFrameBestEffortAndClose(
-        opcode: WebSocketOpcode,
-        payload: ByteBuffer
-    ) {
+    private func writeNormalClose(execStatus: Data? = nil) {
         guard let channel, channel.isActive, channel.isWritable else {
             channel?.close(promise: nil)
             return
         }
-        let frame = WebSocketFrame(
-            fin: true,
-            opcode: opcode,
-            maskKey: nil,
-            data: payload
-        )
-        let closeTimeout = channel.eventLoop.scheduleTask(in: .milliseconds(100)) {
+        var payload = channel.allocator.buffer(capacity: 2)
+        payload.write(webSocketErrorCode: .normalClosure)
+        let close = WebSocketFrame(fin: true, opcode: .connectionClose, data: payload)
+        let timeout = channel.eventLoop.scheduleTask(in: .milliseconds(100)) {
             channel.close(promise: nil)
         }
-        let writeFuture: EventLoopFuture<Void> = channel.writeAndFlush(frame)
-        writeFuture.whenComplete { _ in
-            closeTimeout.cancel()
+        channel.closeFuture.whenComplete { _ in timeout.cancel() }
+
+        guard let execStatus, !execStatus.isEmpty, let buffer = makeFramePayload(stream: 3, payload: execStatus) else {
+            channel.writeAndFlush(close).whenComplete { _ in channel.close(promise: nil) }
+            return
+        }
+        // A status frame carries the command result. Only a normal WebSocket close ends the client-go streams cleanly.
+        let status = WebSocketFrame(fin: true, opcode: .binary, data: buffer)
+        channel.writeAndFlush(status).flatMap {
+            channel.writeAndFlush(close)
+        }.whenFailure { _ in
             channel.close(promise: nil)
         }
     }
@@ -4319,15 +4291,6 @@ private final class CRIShimStreamingWebSocketHandler: ChannelDuplexHandler, Remo
         var buffer = channel.allocator.buffer(capacity: payload.count + 1)
         buffer.writeInteger(stream)
         buffer.writeBytes(payload)
-        return buffer
-    }
-
-    private func makeWebSocketClosePayload() -> ByteBuffer? {
-        guard let channel else {
-            return nil
-        }
-        var buffer = channel.allocator.buffer(capacity: 2)
-        buffer.write(webSocketErrorCode: .normalClosure)
         return buffer
     }
 

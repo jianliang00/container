@@ -19,29 +19,35 @@ import Foundation
 import Logging
 import Network
 
-/// A host administrator authorizes one VM NIC and one TCP endpoint per entry.
-/// No fields come from guest requests or sandbox annotations.
+/// A host administrator authorizes a VM NIC to share all IPv4 egress
+/// routed through one specific VPN interface.
 public struct TunnelNATRule: Codable, Equatable, Sendable {
     public let guestMAC: String
     public let tunnel: String
-    public let destination: String
-    public let port: UInt16
 
-    public init(guestMAC: String, tunnel: String, destination: String, port: UInt16) {
+    public init(guestMAC: String, tunnel: String) {
         self.guestMAC = guestMAC
         self.tunnel = tunnel
-        self.destination = destination
-        self.port = port
+    }
+
+    public init(from decoder: Decoder) throws {
+        // Ignoring an old destination or port here would silently expand access.
+        guard let fields = try? [String: String](from: decoder), fields.count == 2,
+            let guestMAC = fields["guestMAC"], let tunnel = fields["tunnel"]
+        else {
+            throw DecodingError.dataCorrupted(
+                .init(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "tunnelNAT accepts only guestMAC and tunnel. Each entry authorizes all IPv4 traffic routed through that tunnel."
+                ))
+        }
+        self.init(guestMAC: guestMAC, tunnel: tunnel)
     }
 
     var valid: Bool {
-        guard let mac = TunnelNAT.mac(guestMAC), let first = mac.first, first & 3 == 2,
-            tunnel.hasPrefix("utun"), (5...9).contains(tunnel.utf8.count),
-            tunnel.utf8.dropFirst(4).allSatisfy({ (48...57).contains($0) }),
-            let ip = IPv4Address(destination), let octet = ip.rawValue.first,
-            ip.debugDescription == destination, octet > 0, octet != 127, octet < 224, port != 0
-        else { return false }
-        return true
+        guard let first = TunnelNAT.mac(guestMAC)?.first, first & 3 == 2 else { return false }
+        return tunnel.hasPrefix("utun") && (5...9).contains(tunnel.utf8.count)
+            && tunnel.utf8.dropFirst(4).allSatisfy { (48...57).contains($0) }
     }
 }
 
@@ -61,7 +67,7 @@ extension CRIShimConfig {
                 issues.append("tunnelNAT requires a dedicated virtualizationNAT node")
             }
             if tunnelNAT.count > 64 || !tunnelNAT.allSatisfy(\.valid) {
-                issues.append("tunnelNAT requires at most 64 exact guest MAC, utun interface, IPv4 and TCP port tuples")
+                issues.append("tunnelNAT requires at most 64 guest MAC and utun interface pairs")
             }
         }
         return issues
@@ -119,7 +125,7 @@ enum TunnelNAT {
         var lines: Set<String> = []
         for rule in rules where rule.valid {
             guard let nic = mac(rule.guestMAC), let address = addresses[nic] else { continue }
-            lines.insert("nat on \(rule.tunnel) inet proto tcp from \(address) to \(rule.destination) port = \(rule.port) -> (\(rule.tunnel):0)")
+            lines.insert("nat on \(rule.tunnel) inet from \(address) to any -> (\(rule.tunnel):0)")
         }
         return lines.sorted()
     }

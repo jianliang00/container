@@ -21,7 +21,7 @@ import os
 @testable import ContainerCRIShimMacOS
 
 struct TunnelNATTests {
-    private let rule = TunnelNATRule(guestMAC: "02:00:01:02:03:04", tunnel: "utun4", destination: "192.0.2.3", port: 443)
+    private let rule = TunnelNATRule(guestMAC: "02:00:01:02:03:04", tunnel: "utun4")
     private let lease = """
         {
             name=guest
@@ -31,10 +31,10 @@ struct TunnelNATTests {
         }
         """
     private let arp = "? (192.168.65.2) at 2:0:1:2:3:4 on bridge100 ifscope [bridge]"
-    private let line = "nat on utun4 inet proto tcp from 192.168.65.2 to 192.0.2.3 port = 443 -> (utun4:0)"
+    private let line = "nat on utun4 inet from 192.168.65.2 to any -> (utun4:0)"
 
     @Test
-    func configIsOptInAndCannotExpressUnboundedRules() throws {
+    func configIsOptInAndRequiresSpecificGuestAndTunnel() throws {
         var config = CRIShimConfig(defaults: .init(networkBackend: "virtualizationNAT"))
         #expect(config.tunnelNAT == nil)
         config.tunnelNAT = [rule]
@@ -47,16 +47,38 @@ struct TunnelNATTests {
         config.natRecovery = .init(legacyStaticIPv4Addresses: ["0.0.0.0/0"], dnsServers: ["bad"])
         #expect(config.compatNetworkValidationIssues.count == 2)
         for invalid in [
-            TunnelNATRule(guestMAC: "ff:ff:ff:ff:ff:ff", tunnel: "utun1", destination: "192.0.2.3", port: 443),
-            .init(guestMAC: rule.guestMAC, tunnel: "utun4\npass all", destination: rule.destination, port: 443),
-            .init(guestMAC: rule.guestMAC, tunnel: "en0", destination: rule.destination, port: 443),
-            .init(guestMAC: rule.guestMAC, tunnel: rule.tunnel, destination: "0.0.0.0/0", port: 443),
-            .init(guestMAC: rule.guestMAC, tunnel: rule.tunnel, destination: "127.0.0.1", port: 443),
-            .init(guestMAC: rule.guestMAC, tunnel: rule.tunnel, destination: rule.destination, port: 0),
+            TunnelNATRule(guestMAC: "ff:ff:ff:ff:ff:ff", tunnel: "utun1"),
+            .init(guestMAC: "any", tunnel: "utun1"),
+            .init(guestMAC: rule.guestMAC, tunnel: "utun4\npass all"),
+            .init(guestMAC: rule.guestMAC, tunnel: "utun"),
+            .init(guestMAC: rule.guestMAC, tunnel: "utun*"),
+            .init(guestMAC: rule.guestMAC, tunnel: "en0"),
         ] {
             #expect(!invalid.valid)
             #expect(TunnelNAT.render([invalid], leases: lease, neighbours: arp, now: 1).isEmpty)
         }
+    }
+
+    @Test
+    func decodingNeverWidensEndpointScopedConfig() throws {
+        let decoder = JSONDecoder()
+        let fields = #""guestMAC":"02:00:01:02:03:04","tunnel":"utun4""#
+        let valid = Data(#"{"tunnelNAT":[{\#(fields)}]}"#.utf8)
+        #expect(try decoder.decode(CRIShimConfig.self, from: valid).tunnelNAT == [rule])
+        for extra in [#""destination":"192.0.2.3","port":443"#, #""destination":"192.0.2.3""#, #""port":443"#, #""protocol":"tcp""#] {
+            let json = Data(#"{"tunnelNAT":[{\#(fields),\#(extra)}]}"#.utf8)
+            #expect(throws: DecodingError.self) { try decoder.decode(CRIShimConfig.self, from: json) }
+        }
+    }
+
+    @Test
+    func allIPv4EgressStaysBoundToEachGuestAndTunnel() {
+        let other = TunnelNATRule(guestMAC: "02:00:01:02:03:05", tunnel: "utun7")
+        let leases = lease + lease.replacingOccurrences(of: "65.2", with: "65.3").replacingOccurrences(of: "3:4", with: "3:5")
+        let neighbours = arp + "\n" + arp.replacingOccurrences(of: "65.2", with: "65.3").replacingOccurrences(of: "3:4", with: "3:5")
+        #expect(TunnelNAT.render([rule], leases: leases, neighbours: neighbours, now: 1) == [line])
+        let both = TunnelNAT.render([other, rule], leases: leases, neighbours: neighbours, now: 1)
+        #expect(both == [line, "nat on utun7 inet from 192.168.65.3 to any -> (utun7:0)"])
     }
 
     @Test

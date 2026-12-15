@@ -328,32 +328,39 @@ that policy, older agents retain their existing boot behavior.
 
 ### Optional tunnel egress on dedicated Compat nodes
 
-The root CRI shim can translate selected VM traffic to the tunnel interface's
-IPv4 address. This shares the host's VPN identity for the selected endpoints.
-Use only on a trusted, single-tenant host with approval for that access. The
-host's DHCP and ARP records identify a NIC by MAC. They cannot authenticate a
-tenant or distinguish domains sharing one destination IP.
+On a dedicated `virtualizationNAT` host, the root CRI shim can share the host's
+VPN identity with a VM. Each entry translates **all IPv4 traffic** from the
+selected VM NIC that the host routes through the named tunnel, across all
+destinations, ports and protocols. The host keeps its existing routes. IPv6
+and traffic leaving through other interfaces are unaffected.
+
+This option defaults to off. Enable it only on a trusted, single-tenant host
+where the VM is authorized to use the full VPN exit. DHCP and ARP identify a
+NIC by MAC and cannot authenticate a tenant.
 
 Add `tunnelNAT` to the node's CRI shim JSON. Copy the guest MAC from the
 sidecar network preparation log and confirm the approved tunnel with
-`route -n get <destination>`. Each rule names one locally administered MAC,
-one utun interface, one destination IPv4 address and one TCP port. Up to 64
-rules are supported. The option defaults to off.
+`route -n get <destination>`. Configure up to 64 pairs of locally administered
+guest MAC addresses and exact `utun` interface names.
 
 ```json
 {
   "tunnelNAT": [
-    {"guestMAC": "02:00:01:02:03:04", "tunnel": "utun4", "destination": "192.0.2.3", "port": 443}
+    {"guestMAC": "02:00:01:02:03:04", "tunnel": "utun4"}
   ]
 }
 ```
 
+The shim rejects entries with extra fields, including `destination` or `port`.
+Leave `tunnelNAT` unset if the VM requires destination restrictions.
+
 PF must already be active with the standard `com.apple/*` NAT anchor. The shim
 checks unexpired DHCP leases and matching bridge neighbours every ten seconds.
 Verify the entries with `pfctl -a com.apple/container-compat-tunnel -s nat`
-and test HTTPS from the guest with certificate verification enabled. Check
-that an unlisted VM retains its prior routing. Update the allowlist when the
-tunnel name, destination or guest identity changes.
+and test two VPN destinations on different ports from the guest. Confirm
+that the anchor contains no rules for unlisted VMs. The shim follows guest
+lease changes. Update the configuration if the guest MAC or tunnel name
+changes. Destination address changes require no configuration update.
 
 Remove the setting and restart the shim during maintenance to withdraw the
 rules. Keep its state directory until cleanup completes. If the shim exits

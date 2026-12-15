@@ -1638,7 +1638,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
         let runtimeSandboxID = try metadataStore.sandbox(id: metadata.sandboxID)?.runtimeSandboxID ?? metadata.sandboxID
         let observation: CRIShimWorkloadObservation
         do {
-            observation = try await confirmedWorkloadObservation(for: metadata, runtimeSandboxID: runtimeSandboxID)
+            observation = try await confirmedWorkloadObservation(
+                for: metadata, runtimeSandboxID: runtimeSandboxID, allowPreStart: purpose != .remove
+            )
         } catch {
             if error is CancellationError { throw error }
             try Task.checkCancellation()
@@ -1691,6 +1693,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
     private func confirmedWorkloadObservation(
         for metadata: CRIShimContainerMetadata,
         runtimeSandboxID: String,
+        allowPreStart: Bool = false,
         confirmSuccessfulTerminal: Bool = false
     ) async throws -> CRIShimWorkloadObservation {
         let requiresConfirmation = metadata.state == .created || metadata.state == .running
@@ -1709,6 +1712,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                 case .running, .stopping:
                     return .snapshot(snapshot)
                 case .stopped:
+                    if allowPreStart && metadata.isPreStartSnapshot(snapshot) {
+                        return .snapshot(snapshot)
+                    }
                     if hasCompleteRuntimeExit(snapshot) {
                         guard confirmSuccessfulTerminal, snapshot.exitCode == 0 else {
                             return .snapshot(snapshot)
@@ -2117,7 +2123,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                 _ = try metadataStore.updateContainer(id: container.id) { current in
                     if let finalWorkloadSnapshot, finalWorkloadSnapshot.status == .stopped {
                         current = current.applying(workloadSnapshot: finalWorkloadSnapshot)
-                    } else if current.state == .created || current.state == .running {
+                    }
+                    // A confirmed sandbox stop also terminates workloads that never started.
+                    if current.state == .created || current.state == .running {
                         current.recordUnknownExit(at: stoppedAt)
                     }
                 }
@@ -2255,7 +2263,7 @@ private func hasCompleteRuntimeExit(_ snapshot: WorkloadSnapshot) -> Bool {
         && (snapshot.exitedAt?.timeIntervalSince1970 ?? 0) > 0
 }
 
-private func isNotFound(_ error: any Error) -> Bool {
+func isNotFound(_ error: any Error) -> Bool {
     if CRIShimErrorMapper.disposition(for: error).kind == .notFound {
         return true
     }

@@ -18,6 +18,7 @@ import Darwin
 import Foundation
 import RuntimeMacOSSidecarShared
 import SystemConfiguration
+import SystemConfiguration.SCDynamicStoreCopyDHCPInfo
 
 struct GuestSystemNetworkConfigurator {
     struct InterfaceConfiguration: Sendable, Equatable {
@@ -94,6 +95,19 @@ struct GuestSystemNetworkConfigurator {
         let ipv4: ProtocolSnapshot?
         let ipv6: ProtocolSnapshot?
         let dns: ProtocolSnapshot?
+        let ownershipKey: CFString
+        let ownership: CFPropertyList?
+    }
+
+    private static func snapshot(_ service: SCNetworkService, created: Bool = false, addedToSet: Bool = false, preferences: SCPreferences) throws -> ServiceSnapshot {
+        let key = try ownershipKey(service)
+        return ServiceSnapshot(
+            service: service, created: created, addedToSet: addedToSet, enabled: SCNetworkServiceGetEnabled(service),
+            ipv4: protocolSnapshot(service: service, type: kSCNetworkProtocolTypeIPv4),
+            ipv6: protocolSnapshot(service: service, type: kSCNetworkProtocolTypeIPv6),
+            dns: protocolSnapshot(service: service, type: kSCNetworkProtocolTypeDNS),
+            ownershipKey: key, ownership: SCPreferencesGetValue(preferences, key)
+        )
     }
 
     private struct ConfiguredInterface {
@@ -115,18 +129,7 @@ struct GuestSystemNetworkConfigurator {
             _ = try requestedIPv6Configuration(interface)
         }
 
-        guard
-            let preferences = SCPreferencesCreate(
-                nil,
-                "container-macos-guest-agent" as CFString,
-                nil
-            )
-        else {
-            throw makeSystemConfigurationError("create preferences session")
-        }
-        guard lockPreferences(preferences) else {
-            throw makeSystemConfigurationError("lock network preferences")
-        }
+        let preferences = try lockedPreferences()
         defer {
             SCPreferencesUnlock(preferences)
         }
@@ -147,15 +150,7 @@ struct GuestSystemNetworkConfigurator {
                 )
                 let service = serviceResult.service
                 snapshots.append(
-                    ServiceSnapshot(
-                        service: service,
-                        created: serviceResult.created,
-                        addedToSet: serviceResult.addedToSet,
-                        enabled: SCNetworkServiceGetEnabled(service),
-                        ipv4: protocolSnapshot(service: service, type: kSCNetworkProtocolTypeIPv4),
-                        ipv6: protocolSnapshot(service: service, type: kSCNetworkProtocolTypeIPv6),
-                        dns: protocolSnapshot(service: service, type: kSCNetworkProtocolTypeDNS)
-                    )
+                    try snapshot(service, created: serviceResult.created, addedToSet: serviceResult.addedToSet, preferences: preferences)
                 )
 
                 guard SCNetworkServiceSetEnabled(service, true) else {
@@ -206,6 +201,7 @@ struct GuestSystemNetworkConfigurator {
                 guard let serviceID = SCNetworkServiceGetServiceID(service) as String? else {
                     throw makeError("network service for \(interface.interfaceName) has no service identifier")
                 }
+                try recordManagedConfiguration(service, managesDNS: dns != nil, preferences: preferences)
                 configured.append(
                     ConfiguredInterface(
                         request: interface,
@@ -216,12 +212,7 @@ struct GuestSystemNetworkConfigurator {
                 )
             }
 
-            guard SCPreferencesCommitChanges(preferences) else {
-                throw makeSystemConfigurationError("commit network preferences")
-            }
-            guard SCPreferencesApplyChanges(preferences) else {
-                throw makeSystemConfigurationError("apply network preferences")
-            }
+            try commitAndApply(preferences)
 
             return try waitForEffectiveConfiguration(
                 configured,
@@ -348,6 +339,16 @@ struct GuestSystemNetworkConfigurator {
         }
 
         return (nameservers, domain, searchDomains, options)
+    }
+
+    private static func lockedPreferences() throws -> SCPreferences {
+        guard let preferences = SCPreferencesCreate(nil, "container-macos-guest-agent" as CFString, nil) else {
+            throw makeSystemConfigurationError("create preferences session")
+        }
+        guard lockPreferences(preferences) else {
+            throw makeSystemConfigurationError("lock network preferences")
+        }
+        return preferences
     }
 
     private static func lockPreferences(_ preferences: SCPreferences) -> Bool {
@@ -531,13 +532,29 @@ struct GuestSystemNetworkConfigurator {
         )
     }
 
+    private static func commitAndApply(_ preferences: SCPreferences) throws {
+        guard SCPreferencesCommitChanges(preferences) else {
+            throw makeSystemConfigurationError("commit network preferences")
+        }
+        guard SCPreferencesApplyChanges(preferences) else {
+            throw makeSystemConfigurationError("apply network preferences")
+        }
+    }
+
     private static func rollback(
         snapshots: [ServiceSnapshot],
         networkSet: SCNetworkSet,
         removeNetworkSet: Bool,
-        preferences: SCPreferences
+        preferences: SCPreferences,
+        persist: (SCPreferences) throws -> Void = commitAndApply
     ) {
         for snapshot in snapshots.reversed() {
+            let key = snapshot.ownershipKey
+            if let ownership = snapshot.ownership {
+                SCPreferencesSetValue(preferences, key, ownership)
+            } else if SCPreferencesGetValue(preferences, key) != nil {
+                SCPreferencesRemoveValue(preferences, key)
+            }
             if snapshot.created {
                 _ = SCNetworkServiceRemove(snapshot.service)
                 continue
@@ -553,8 +570,7 @@ struct GuestSystemNetworkConfigurator {
         if removeNetworkSet {
             _ = SCNetworkSetRemove(networkSet)
         }
-        _ = SCPreferencesCommitChanges(preferences)
-        _ = SCPreferencesApplyChanges(preferences)
+        try? persist(preferences)
     }
 
     private static func restoreProtocol(
@@ -1137,5 +1153,112 @@ struct GuestSystemNetworkConfigurator {
             code: 1,
             userInfo: [NSLocalizedDescriptionKey: message]
         )
+    }
+}
+
+extension GuestSystemNetworkConfigurator {
+    // Store ownership in the same transaction as the service settings. Service IDs
+    // survive a disk move even when VZ assigns the new device a different MAC.
+    private static func ownershipKey(_ service: SCNetworkService) throws -> CFString {
+        guard let id = SCNetworkServiceGetServiceID(service) else { throw makeError("missing network service identifier") }
+        return "ContainerManagedNetwork-\(id)" as CFString
+    }
+
+    private static func settings(_ service: SCNetworkService, type: CFString) -> NSDictionary {
+        guard let value = protocolSnapshot(service: service, type: type) else { return [:] }
+        return ["enabled": value.enabled, "configuration": value.configuration as NSDictionary? ?? [:]]
+    }
+
+    static func recordManagedConfiguration(_ service: SCNetworkService, managesDNS: Bool, preferences: SCPreferences) throws {
+        var record = [
+            "ipv4": settings(service, type: kSCNetworkProtocolTypeIPv4),
+            "ipv6": settings(service, type: kSCNetworkProtocolTypeIPv6),
+        ]
+        if managesDNS { record["dns"] = settings(service, type: kSCNetworkProtocolTypeDNS) }
+        guard SCPreferencesSetValue(preferences, try ownershipKey(service), record as CFDictionary) else {
+            throw makeSystemConfigurationError("record managed network settings")
+        }
+    }
+
+    static func validateNATLease(routers: Data?, published: NSDictionary?) throws {
+        // DHCP option 3 is a list of four-byte routers, in preference order.
+        guard let routers, routers.count >= 4, routers.count.isMultiple(of: 4),
+            let published, let router = published[kSCPropNetIPv4Router as String] as? String,
+            router == routers.prefix(4).map(String.init).joined(separator: "."),
+            let address = stringArray(published[kSCPropNetIPv4Addresses as String]).first,
+            !address.isEmpty, address != "0.0.0.0", !address.hasPrefix("169.254.")
+        else { throw makeError("waiting for a DHCP address and matching IPv4 gateway") }
+    }
+
+    private static func waitForNATLease(serviceID: CFString) throws {
+        guard let store = SCDynamicStoreCreate(nil, "container-macos-guest-agent-nat" as CFString, nil, nil) else {
+            throw makeSystemConfigurationError("create DHCP validation session")
+        }
+        try waitForPublishedState {
+            let dhcp = SCDynamicStoreCopyDHCPInfo(store, serviceID)
+            let routers = dhcp.flatMap { DHCPInfoGetOptionData($0, 3) as Data? }
+            let active = dynamicStoreDictionary(store: store, key: "State:/Network/Service/\(serviceID)/IPv4")
+            try validateNATLease(routers: routers, published: active)
+        }
+    }
+
+    static func restoreNAT(_ request: MacOSGuestNATRecovery, interfaceName: String) throws -> Bool {
+        let preferences = try lockedPreferences()
+        defer { SCPreferencesUnlock(preferences) }
+        guard let networkSet = SCNetworkSetCopyCurrent(preferences) else { return false }
+        let services = (SCNetworkSetCopyServices(networkSet) as NSArray? ?? []).compactMap(networkService(from:)).filter { service in
+            guard let interface = SCNetworkServiceGetInterface(service) else { return false }
+            return SCNetworkInterfaceGetBSDName(interface) as String? == interfaceName
+        }
+        guard services.count == 1, let service = services.first, let serviceID = SCNetworkServiceGetServiceID(service) else { return false }
+        return try restoreNAT(
+            request, service: service, networkSet: networkSet, preferences: preferences,
+            persist: commitAndApply, waitForLease: { try waitForNATLease(serviceID: serviceID) }
+        )
+    }
+
+    static func restoreNAT(
+        _ request: MacOSGuestNATRecovery, service: SCNetworkService, networkSet: SCNetworkSet, preferences: SCPreferences,
+        persist: (SCPreferences) throws -> Void, waitForLease: () throws -> Void
+    ) throws -> Bool {
+        let original = try snapshot(service, preferences: preferences)
+        guard original.enabled, original.ipv4?.enabled == true, let ipv4 = original.ipv4?.configuration as? [String: Any],
+            ipv4[kSCPropNetIPv4ConfigMethod as String] as? String == kSCValNetIPv4ConfigMethodManual as String,
+            let addresses = ipv4[kSCPropNetIPv4Addresses as String] as? [String], addresses.count == 1
+        else { return false }
+
+        let record = original.ownership as? [String: NSDictionary]
+        if let record {
+            guard record["ipv4"] == settings(service, type: kSCNetworkProtocolTypeIPv4) else { return false }
+        } else {
+            guard original.ownership == nil, request.legacyStaticIPv4Addresses.contains(addresses[0]) else { return false }
+        }
+
+        // Each protocol can be edited independently after the Full-mode boot.
+        let resetIPv6 = record == nil || record?["ipv6"] == settings(service, type: kSCNetworkProtocolTypeIPv6)
+        let resetDNS = record == nil || record?["dns"] == settings(service, type: kSCNetworkProtocolTypeDNS)
+        try setProtocolConfiguration(
+            service: service, type: kSCNetworkProtocolTypeIPv4,
+            configuration: [kSCPropNetIPv4ConfigMethod as String: kSCValNetIPv4ConfigMethodDHCP], enabled: true)
+        if resetIPv6 {
+            try setProtocolConfiguration(
+                service: service, type: kSCNetworkProtocolTypeIPv6,
+                configuration: [kSCPropNetIPv6ConfigMethod as String: kSCValNetIPv6ConfigMethodAutomatic], enabled: true)
+        }
+        if resetDNS {
+            let dns = request.dnsServers.isEmpty ? [:] : [kSCPropNetDNSServerAddresses as String: request.dnsServers]
+            try setProtocolConfiguration(service: service, type: kSCNetworkProtocolTypeDNS, configuration: dns, enabled: true)
+        }
+        if record != nil, !SCPreferencesRemoveValue(preferences, original.ownershipKey) {
+            throw makeSystemConfigurationError("remove network ownership")
+        }
+        do {
+            try persist(preferences)
+            try waitForLease()
+        } catch {
+            rollback(snapshots: [original], networkSet: networkSet, removeNetworkSet: false, preferences: preferences, persist: persist)
+            throw error
+        }
+        return resetDNS
     }
 }

@@ -35,6 +35,7 @@ struct GuestAgentTCPConnectTests {
             MacOSGuestProcessProtocol.durableProcessV4,
             "projectedVolumeV1",
             MacOSGuestFileSystemSyncRequest.capability,
+            MacOSGuestNATRecovery.capability,
         ]
         #expect(MacOSGuestAgentCapabilities.advertised == expected)
         #expect(try JSONDecoder().decode([String].self, from: MacOSGuestAgentCapabilities.encodedJSON()) == expected)

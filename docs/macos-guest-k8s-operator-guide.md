@@ -298,6 +298,69 @@ For validation Pods that only check image pull, VM start, logs, and exec, set
 needs Kubernetes API credentials or when the validation explicitly covers the
 projected ServiceAccount token volume.
 
+### Cold boot after moving a Full disk to Compat
+
+Use a sidecar and guest agent that negotiate `natRecoveryV1`. Full mode records
+the network settings it owns in the same preferences transaction that writes
+them. On a Compat cold boot the agent matches the virtual NIC by MAC and the
+network service by service ID. If the saved static IPv4 settings still match,
+it switches to DHCP, restores automatic IPv6 and clears managed DNS. It keeps
+independently edited IPv6 and DNS settings. A failed DHCP check rolls back the
+preferences. Memory-state restores retain their existing compatibility checks.
+
+For older disks, an administrator can add `natRecovery` to the node's CRI shim
+JSON. Each listed address authorizes migration of an unmarked static service
+with that exact address, including its IPv6 and DNS configuration. Scope this
+list to the migration window and remove it afterwards. The optional nameservers
+apply when resetting DNS. Omit them to accept the DHCP resolver.
+
+```json
+{
+  "natRecovery": {
+    "legacyStaticIPv4Addresses": ["10.42.12.7"],
+    "dnsServers": ["fd00::53"]
+  }
+}
+```
+
+An explicit recovery policy requires an updated agent inside the disk. Without
+that policy, older agents retain their existing boot behavior.
+
+### Optional tunnel egress on dedicated Compat nodes
+
+The root CRI shim can translate selected VM traffic to the tunnel interface's
+IPv4 address. This shares the host's VPN identity for the selected endpoints.
+Use only on a trusted, single-tenant host with approval for that access. The
+host's DHCP and ARP records identify a NIC by MAC. They cannot authenticate a
+tenant or distinguish domains sharing one destination IP.
+
+Add `tunnelNAT` to the node's CRI shim JSON. Copy the guest MAC from the
+sidecar network preparation log and confirm the approved tunnel with
+`route -n get <destination>`. Each rule names one locally administered MAC,
+one utun interface, one destination IPv4 address and one TCP port. Up to 64
+rules are supported. The option defaults to off.
+
+```json
+{
+  "tunnelNAT": [
+    {"guestMAC": "02:00:01:02:03:04", "tunnel": "utun4", "destination": "192.0.2.3", "port": 443}
+  ]
+}
+```
+
+PF must already be active with the standard `com.apple/*` NAT anchor. The shim
+checks unexpired DHCP leases and matching bridge neighbours every ten seconds.
+Verify the entries with `pfctl -a com.apple/container-compat-tunnel -s nat`
+and test HTTPS from the guest with certificate verification enabled. Check
+that an unlisted VM retains its prior routing. Update the allowlist when the
+tunnel name, destination or guest identity changes.
+
+Remove the setting and restart the shim during maintenance to withdraw the
+rules. Keep its state directory until cleanup completes. If the shim exits
+abruptly, the next start reconciles its anchor. To withdraw new connections
+while the shim is stopped, use `pfctl -a com.apple/container-compat-tunnel -F nat`.
+Existing PF connection states can outlive rule removal.
+
 ## API-Backed Pod
 
 ```yaml

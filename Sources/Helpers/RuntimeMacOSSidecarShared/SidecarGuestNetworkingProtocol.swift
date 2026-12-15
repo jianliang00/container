@@ -72,7 +72,21 @@ public struct MacOSGuestDNSConfiguration: Codable, Sendable, Equatable {
     }
 }
 
+public struct MacOSGuestNATRecovery: Codable, Sendable, Equatable {
+    public static let capability = "natRecoveryV1"
+    public let macAddress: String
+    public let legacyStaticIPv4Addresses: [String]
+    public let dnsServers: [String]
+
+    public init(macAddress: String, legacyStaticIPv4Addresses: [String] = [], dnsServers: [String] = []) {
+        self.macAddress = macAddress
+        self.legacyStaticIPv4Addresses = legacyStaticIPv4Addresses
+        self.dnsServers = dnsServers
+    }
+}
+
 public struct MacOSGuestNetworkConfigurationRequest: Codable, Sendable, Equatable {
+    public let natRecovery: MacOSGuestNATRecovery?
     public let interfaces: [MacOSGuestNetworkInterfaceConfiguration]
     public let primaryInterfaceIndex: Int
     public let dns: MacOSGuestDNSConfiguration?
@@ -80,8 +94,10 @@ public struct MacOSGuestNetworkConfigurationRequest: Codable, Sendable, Equatabl
     public init(
         interfaces: [MacOSGuestNetworkInterfaceConfiguration],
         primaryInterfaceIndex: Int = 0,
-        dns: MacOSGuestDNSConfiguration?
+        dns: MacOSGuestDNSConfiguration?,
+        natRecovery: MacOSGuestNATRecovery? = nil
     ) {
+        self.natRecovery = natRecovery
         self.interfaces = interfaces
         self.primaryInterfaceIndex = primaryInterfaceIndex
         self.dns = dns

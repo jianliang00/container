@@ -22,8 +22,27 @@ import RuntimeMacOSSidecarShared
 enum MacOSGuestNetworkBootstrap {
     static func makeRequest(
         containerConfig: ContainerConfiguration,
-        lease: MacOSGuestNetworkLease?
+        lease: MacOSGuestNetworkLease?,
+        natMACAddress: String? = nil,
+        capabilities: Set<String> = []
     ) throws -> MacOSGuestNetworkConfigurationRequest? {
+        if containerConfig.macosGuest?.networkBackend == .virtualizationNAT {
+            let policy = containerConfig.macosGuest?.natRecovery
+            guard capabilities.contains(MacOSGuestNATRecovery.capability), let natMACAddress else {
+                if policy != nil {
+                    throw ContainerizationError(.unsupported, message: "configured NAT recovery requires a compatible guest agent and NAT device")
+                }
+                return nil
+            }
+            return .init(
+                interfaces: [], dns: nil,
+                natRecovery: .init(
+                    macAddress: natMACAddress,
+                    legacyStaticIPv4Addresses: policy?.legacyStaticIPv4Addresses ?? [],
+                    dnsServers: policy?.dnsServers ?? []
+                )
+            )
+        }
         guard containerConfig.macosGuest?.networkBackend == .vmnetShared else {
             return nil
         }

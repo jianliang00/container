@@ -1,0 +1,185 @@
+//===----------------------------------------------------------------------===//
+// Copyright © 2026 Apple Inc. and the container project authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//   https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//===----------------------------------------------------------------------===//
+
+import Foundation
+import Testing
+import os
+
+@testable import ContainerCRIShimMacOS
+
+struct TunnelNATTests {
+    private let rule = TunnelNATRule(guestMAC: "02:00:01:02:03:04", tunnel: "utun4", destination: "192.0.2.3", port: 443)
+    private let lease = """
+        {
+            name=guest
+            ip_address=192.168.65.2
+            hw_address=1,2:0:1:2:3:4
+            lease=0x100
+        }
+        """
+    private let arp = "? (192.168.65.2) at 2:0:1:2:3:4 on bridge100 ifscope [bridge]"
+    private let line = "nat on utun4 inet proto tcp from 192.168.65.2 to 192.0.2.3 port = 443 -> (utun4:0)"
+
+    @Test
+    func configIsOptInAndCannotExpressUnboundedRules() throws {
+        var config = CRIShimConfig(defaults: .init(networkBackend: "virtualizationNAT"))
+        #expect(config.tunnelNAT == nil)
+        config.tunnelNAT = [rule]
+        config.natRecovery = .init(legacyStaticIPv4Addresses: ["10.42.1.5"], dnsServers: ["fd00::53"])
+        #expect(config.compatNetworkValidationIssues.isEmpty)
+        #expect(try JSONDecoder().decode(CRIShimConfig.self, from: JSONEncoder().encode(config)) == config)
+        config.defaults?.networkBackend = "vmnetShared"
+        #expect(!config.compatNetworkValidationIssues.isEmpty)
+        config.defaults?.networkBackend = "virtualizationNAT"
+        config.natRecovery = .init(legacyStaticIPv4Addresses: ["0.0.0.0/0"], dnsServers: ["bad"])
+        #expect(config.compatNetworkValidationIssues.count == 2)
+        for invalid in [
+            TunnelNATRule(guestMAC: "ff:ff:ff:ff:ff:ff", tunnel: "utun1", destination: "192.0.2.3", port: 443),
+            .init(guestMAC: rule.guestMAC, tunnel: "utun4\npass all", destination: rule.destination, port: 443),
+            .init(guestMAC: rule.guestMAC, tunnel: "en0", destination: rule.destination, port: 443),
+            .init(guestMAC: rule.guestMAC, tunnel: rule.tunnel, destination: "0.0.0.0/0", port: 443),
+            .init(guestMAC: rule.guestMAC, tunnel: rule.tunnel, destination: "127.0.0.1", port: 443),
+            .init(guestMAC: rule.guestMAC, tunnel: rule.tunnel, destination: rule.destination, port: 0),
+        ] {
+            #expect(!invalid.valid)
+            #expect(TunnelNAT.render([invalid], leases: lease, neighbours: arp, now: 1).isEmpty)
+        }
+    }
+
+    @Test
+    func addressChangeAndLeaseExpiry() {
+        #expect(TunnelNAT.render([rule, rule], leases: lease, neighbours: arp, now: 255) == [line])
+        #expect(TunnelNAT.render([rule], leases: lease, neighbours: arp, now: 256).isEmpty)
+        #expect(TunnelNAT.render([rule], leases: lease, neighbours: "", now: 1).isEmpty)
+        let newLease = lease.replacingOccurrences(of: "65.2", with: "65.3")
+        let newARP = arp.replacingOccurrences(of: "65.2", with: "65.3")
+        #expect(TunnelNAT.render([rule], leases: newLease, neighbours: arp, now: 1).isEmpty)
+        #expect(TunnelNAT.render([rule], leases: lease + newLease, neighbours: arp, now: 1).isEmpty)
+        #expect(TunnelNAT.render([rule], leases: newLease, neighbours: newARP, now: 1) == [line.replacingOccurrences(of: "65.2", with: "65.3")])
+        let collision = lease.replacingOccurrences(of: "3:4", with: "3:5")
+        #expect(TunnelNAT.render([rule], leases: lease + collision, neighbours: arp, now: 1).isEmpty)
+        #expect(TunnelNAT.render([rule], leases: lease, neighbours: arp.replacingOccurrences(of: "bridge100", with: "en0"), now: 1).isEmpty)
+    }
+
+    @Test
+    func pfParserAcceptsRenderedAndEmptyAnchor() throws {
+        for lines in [TunnelNAT.render([rule], leases: lease, neighbours: arp, now: 1), []] {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/sbin/pfctl")
+            process.arguments = ["-n", "-a", TunnelNAT.anchor, "-N", "-f", "-"]
+            let input = Pipe()
+            process.standardInput = input
+            try process.run()
+            try input.fileHandleForWriting.write(contentsOf: Data((lines.joined(separator: "\n") + "\n").utf8))
+            try input.fileHandleForWriting.close()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+        }
+    }
+
+    @Test
+    func reconciliationRemovesStaleRulesOnLeaseReadFailure() throws {
+        let installed = OSAllocatedUnfairLock(initialState: "")
+        let neighbours = arp
+        let run: TunnelNAT.Run = { path, args, input in
+            if path == "/usr/sbin/arp" { return neighbours }
+            #expect(path == "/sbin/pfctl")
+            #expect(args.contains(TunnelNAT.anchor))
+            if args.contains("-s") { return installed.withLock { $0 } }
+            if let input, !args.contains("-n") { installed.withLock { $0 = input } }
+            return ""
+        }
+        try TunnelNAT.reconcile([rule], now: 5, leases: { lease }, run: run)
+        #expect(installed.withLock { $0 } == line + "\n")
+        #expect(throws: POSIXError.self) {
+            try TunnelNAT.reconcile([rule], now: 6, leases: { throw POSIXError(.EIO) }, run: run)
+        }
+        #expect(installed.withLock { $0 } == "\n")
+        #expect(throws: CRIShimError.self) {
+            try TunnelNAT.replace([line]) { _, _, _ in "" }
+        }
+    }
+
+    @Test
+    func anchorOwnershipAndShutdown() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let installed = OSAllocatedUnfairLock(initialState: line + "\n")
+        let neighbours = arp
+        let leases = lease.replacingOccurrences(of: "0x100", with: "0xffffffff")
+        let run: TunnelNAT.Run = { path, args, input in
+            if path == "/usr/sbin/arp" { return neighbours }
+            if args == ["-s", "nat"] { return "nat-anchor \"com.apple/*\" all\n" }
+            #expect(args.contains(TunnelNAT.anchor))
+            if args.contains("-s") { return installed.withLock { $0 } }
+            if let input, !args.contains("-n") { installed.withLock { $0 = input } }
+            return ""
+        }
+        await #expect(throws: CRIShimError.self) {
+            try await TunnelNAT.withAnchor(marker: marker, rules: [rule], run: run, leases: { leases }) {
+                Issue.record("an unrelated anchor must prevent startup")
+            }
+        }
+        #expect(installed.withLock { $0 } == line + "\n")
+        try Data().write(to: marker)
+        try await TunnelNAT.withAnchor(marker: marker, rules: [], run: run, leases: { leases }) {
+            #expect(!FileManager.default.fileExists(atPath: marker.path))
+            #expect(installed.withLock { $0 } == "\n")
+        }
+        installed.withLock { $0 = "" }
+        await #expect(throws: POSIXError.self) {
+            try await TunnelNAT.withAnchor(marker: marker, rules: [rule], run: run, leases: { leases }) {
+                for _ in 0..<100 where installed.withLock({ $0.isEmpty }) {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(installed.withLock { $0 } == line + "\n")
+                throw POSIXError(.EIO)
+            }
+        }
+        #expect(installed.withLock { $0 } == "\n")
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    @Test
+    func onlyReplacesScopedNATWhenNeeded() throws {
+        let scope = ["-a", TunnelNAT.anchor]
+        let current = line
+        try TunnelNAT.replace([line]) { path, args, input in
+            #expect(path == "/sbin/pfctl")
+            #expect(args == scope + ["-s", "nat"])
+            #expect(input == nil)
+            return current + "\n"
+        }
+        let calls = OSAllocatedUnfairLock(initialState: [[String]]())
+        try TunnelNAT.replace([]) { _, args, input in
+            let first = calls.withLock {
+                $0.append(args)
+                return $0.count == 1
+            }
+            if input != nil { #expect(input == "\n") }
+            return first ? current : ""
+        }
+        let load = scope + ["-N", "-f", "-"]
+        #expect(calls.withLock { $0 } == [scope + ["-s", "nat"], ["-n"] + load, load, scope + ["-s", "nat"]])
+        #expect(throws: POSIXError.self) {
+            try TunnelNAT.replace([line]) { _, args, _ in
+                if args.first == "-n" { throw POSIXError(.EINVAL) }
+                #expect(args == scope + ["-s", "nat"])
+                return ""
+            }
+        }
+    }
+}

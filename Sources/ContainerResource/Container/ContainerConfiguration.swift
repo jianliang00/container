@@ -331,6 +331,19 @@ public struct ContainerConfiguration: Sendable, Codable {
         public var guiEnabled: Bool
         public var agentPort: UInt32
         public var networkBackend: NetworkBackend
+
+        /// Node-selected migration policy for disks created before ownership tracking.
+        public struct NATRecovery: Codable, Sendable, Equatable {
+            public var legacyStaticIPv4Addresses: [String]?
+            public var dnsServers: [String]?
+
+            public init(legacyStaticIPv4Addresses: [String]? = nil, dnsServers: [String]? = nil) {
+                self.legacyStaticIPv4Addresses = legacyStaticIPv4Addresses
+                self.dnsServers = dnsServers
+            }
+        }
+
+        public var natRecovery: NATRecovery?
         public var vmnetDisconnectRecovery: VMNetDisconnectRecovery
         public var vmnetRecoveryStatePath: String?
         public var vmnetRecoveryRequestPath: String?
@@ -347,6 +360,7 @@ public struct ContainerConfiguration: Sendable, Codable {
             case guiEnabled
             case agentPort
             case networkBackend
+            case natRecovery
             case vmnetDisconnectRecovery
             case vmnetRecoveryStatePath
             case vmnetRecoveryRequestPath
@@ -360,6 +374,7 @@ public struct ContainerConfiguration: Sendable, Codable {
             guiEnabled: Bool,
             agentPort: UInt32,
             networkBackend: NetworkBackend = .virtualizationNAT,
+            natRecovery: NATRecovery? = nil,
             vmnetDisconnectRecovery: VMNetDisconnectRecovery = .disabled,
             vmnetRecoveryStatePath: String? = nil,
             vmnetRecoveryRequestPath: String? = nil,
@@ -371,6 +386,7 @@ public struct ContainerConfiguration: Sendable, Codable {
             self.guiEnabled = guiEnabled
             self.agentPort = agentPort
             self.networkBackend = networkBackend
+            self.natRecovery = natRecovery
             self.vmnetDisconnectRecovery = vmnetDisconnectRecovery
             self.vmnetRecoveryStatePath = vmnetRecoveryStatePath
             self.vmnetRecoveryRequestPath = vmnetRecoveryRequestPath
@@ -385,6 +401,7 @@ public struct ContainerConfiguration: Sendable, Codable {
             guiEnabled = try container.decode(Bool.self, forKey: .guiEnabled)
             agentPort = try container.decode(UInt32.self, forKey: .agentPort)
             networkBackend = try container.decodeIfPresent(NetworkBackend.self, forKey: .networkBackend) ?? .virtualizationNAT
+            natRecovery = try container.decodeIfPresent(NATRecovery.self, forKey: .natRecovery)
             vmnetDisconnectRecovery =
                 try container.decodeIfPresent(VMNetDisconnectRecovery.self, forKey: .vmnetDisconnectRecovery) ?? .disabled
             vmnetRecoveryStatePath = try container.decodeIfPresent(String.self, forKey: .vmnetRecoveryStatePath)
@@ -400,6 +417,7 @@ public struct ContainerConfiguration: Sendable, Codable {
             try container.encode(guiEnabled, forKey: .guiEnabled)
             try container.encode(agentPort, forKey: .agentPort)
             try container.encode(networkBackend, forKey: .networkBackend)
+            try container.encodeIfPresent(natRecovery, forKey: .natRecovery)
             try container.encode(vmnetDisconnectRecovery, forKey: .vmnetDisconnectRecovery)
             try container.encodeIfPresent(vmnetRecoveryStatePath, forKey: .vmnetRecoveryStatePath)
             try container.encodeIfPresent(vmnetRecoveryRequestPath, forKey: .vmnetRecoveryRequestPath)

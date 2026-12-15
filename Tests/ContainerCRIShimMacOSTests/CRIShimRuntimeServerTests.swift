@@ -172,34 +172,21 @@ struct CRIShimRuntimeServerTests {
     }
 
     @Test
-    func imageProtectionRefreshesDisappearingSandboxOnceAndKeepsLiveReferences() async throws {
-        let root = makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: root) }
+    func imageProtectionDoesNotInspectBootingOrDisappearingSandboxes() async throws {
         let configuration = try makeSandboxConfiguration(id: "live")
         let runtime = RecordingRuntimeManager(
             execSyncResult: ExecSyncResult(exitCode: 0, stdout: Data(), stderr: Data()),
-            logRootURL: root,
             sandboxSnapshots: ["live": SandboxSnapshot(configuration: configuration, status: .running, networks: [], containers: [])]
         )
-        let missing = ContainerizationError(
-            .internalError, message: "failed to inspect sandbox",
-            cause: ContainerizationError(.notFound, message: "container with ID old not found")
-        )
+        runtime.sandboxSnapshotListError = CRIShimError.notFound("sandbox removed during inspection")
         let protection = CRIShimImageGCProtection(runtimeManager: runtime)
-        runtime.sandboxListErrors = [missing]
         let references = try await protection.references()
         #expect(references.contains(configuration.image.digest))
         #expect(references.contains(configuration.image.reference))
-
-        // Neither repeated disappearance nor an unrelated inspection error may allow removal.
-        runtime.sandboxListErrors = [missing, missing]
-        await #expect(throws: ContainerizationError.self) {
-            try await protection.withRemoval { _ in Issue.record("removed with incomplete inventory") }
-        }
-        #expect(runtime.sandboxListErrors.isEmpty)
-        runtime.sandboxListErrors = [CRIShimError.unavailable("runtime offline")]
+        #expect(runtime.inspectSandboxCalls.isEmpty)
+        runtime.sandboxConfigurationListError = CRIShimError.unavailable("runtime offline")
         await #expect(throws: CRIShimError.self) {
-            try await protection.withRemoval { _ in Issue.record("removed after inspection failure") }
+            try await protection.withRemoval { _ in Issue.record("removed after inventory failure") }
         }
     }
 
@@ -5714,6 +5701,8 @@ struct CRIShimRuntimeServerTests {
             let deadline = CallOptions(timeLimit: .timeout(.seconds(2)))
             async let containers = client.listContainers(.init(), callOptions: deadline)
             async let sandboxes = client.listPodSandbox(.init(), callOptions: deadline)
+            let status = try await client.containerStatus(.with { $0.containerID = "container-1" }, callOptions: deadline)
+            #expect(status.status.state == .containerCreated)
             let (workloads, pods) = try await (containers, sandboxes)
             #expect(workloads.containers.map(\.state) == [.containerCreated])
             #expect(pods.items.map(\.state) == [.sandboxReady])
@@ -7352,10 +7341,16 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
         return snapshot
     }
 
-    var sandboxListErrors: [any Error] = []
+    var sandboxSnapshotListError: CRIShimError?
+    var sandboxConfigurationListError: CRIShimError?
+
+    func listSandboxConfigurations() async throws -> [SandboxConfiguration] {
+        if let sandboxConfigurationListError { throw sandboxConfigurationListError }
+        return try sandboxSnapshots.values.map { try $0.requiredConfiguration() }
+    }
 
     func listSandboxSnapshots() async throws -> [SandboxSnapshot] {
-        if !sandboxListErrors.isEmpty { throw sandboxListErrors.removeFirst() }
+        if let sandboxSnapshotListError { throw sandboxSnapshotListError }
         return sandboxSnapshots.values.sorted {
             ($0.configuration?.id ?? "") < ($1.configuration?.id ?? "")
         }

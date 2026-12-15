@@ -114,13 +114,6 @@ func makeCRIContainerStatus(_ metadata: CRIShimContainerMetadata) -> Runtime_V1_
     return status
 }
 
-func makeCRIContainerStatus(
-    _ metadata: CRIShimContainerMetadata,
-    workloadSnapshot: WorkloadSnapshot?
-) -> Runtime_V1_ContainerStatus {
-    makeCRIContainerStatus(metadata.applying(workloadSnapshot: workloadSnapshot))
-}
-
 func makeCRIContainerStats(_ metadata: CRIShimContainerMetadata) -> Runtime_V1_ContainerStats {
     var stats = Runtime_V1_ContainerStats()
     var attributes = Runtime_V1_ContainerAttributes()

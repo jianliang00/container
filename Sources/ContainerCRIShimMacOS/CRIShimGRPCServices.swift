@@ -1091,13 +1091,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             var containers: [CRIShimContainerMetadata] = []
             containers.reserveCapacity(storedContainers.count)
             for metadata in storedContainers {
-                let reconciled = try await lifecycleCoordinator.listedMetadata(
-                    for: CRIShimLifecycleCoordinator.containerKey(metadata.id),
-                    CRIShimLifecycleCoordinator.sandboxKey(metadata.sandboxID),
-                    read: { try self.metadataStore.container(id: metadata.id) }
-                ) { current in
-                    try await self.reconciledContainerMetadataLocked(current, purpose: .list)?.metadata
-                }
+                let reconciled = try await reconciledContainerMetadata(metadata, purpose: .list)
                 if let reconciled {
                     containers.append(reconciled)
                 }
@@ -1477,11 +1471,10 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
     // already hold it; acquiring a container lock here would invert lock order.
     private func removeContainerResourcesLocked(_ storedMetadata: CRIShimContainerMetadata) async throws {
         guard
-            let reconciled = try await reconciledContainerMetadataLocked(storedMetadata, purpose: .remove)
+            let metadata = try await reconciledContainerMetadataLocked(storedMetadata, purpose: .remove)
         else {
             throw CRIShimMetadataStoreError.notFound(kind: .container, id: storedMetadata.id)
         }
-        let metadata = reconciled.metadata
         guard metadata.state != .running else {
             throw CRIShimError.invalidArgument("RemoveContainer requires a stopped container")
         }
@@ -1518,12 +1511,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             }
 
             var response = Runtime_V1_ContainerStatusResponse()
-            response.status = makeCRIContainerStatus(
-                reconciled.metadata,
-                workloadSnapshot: reconciled.workloadSnapshot
-            )
+            response.status = makeCRIContainerStatus(reconciled)
             if request.verbose {
-                response.info = makeCRIStatusInfo(reconciled.metadata)
+                response.info = makeCRIStatusInfo(reconciled)
             }
             return response
         }
@@ -1613,9 +1603,21 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
     }
 
     private func reconciledContainerMetadata(
-        _ metadata: CRIShimContainerMetadata
-    ) async throws -> (metadata: CRIShimContainerMetadata, workloadSnapshot: WorkloadSnapshot?)? {
-        try await withContainerLifecycleLock(id: metadata.id) {
+        _ metadata: CRIShimContainerMetadata,
+        purpose: ContainerObservationPurpose = .status
+    ) async throws -> CRIShimContainerMetadata? {
+        // A VM boot can hold both keys for longer than the status RPC deadline.
+        // Report the committed state during boot, but still serialize status with a running process's stop.
+        if purpose == .list || metadata.state == .created {
+            return try await lifecycleCoordinator.listedMetadata(
+                for: CRIShimLifecycleCoordinator.containerKey(metadata.id),
+                CRIShimLifecycleCoordinator.sandboxKey(metadata.sandboxID),
+                read: { try self.metadataStore.container(id: metadata.id) }
+            ) { current in
+                try await self.reconciledContainerMetadataLocked(current, purpose: purpose)
+            }
+        }
+        return try await withContainerLifecycleLock(id: metadata.id) {
             try await withSandboxLifecycleLock(id: metadata.sandboxID) {
                 guard let current = try metadataStore.container(id: metadata.id) else {
                     return nil
@@ -1628,11 +1630,11 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
     private func reconciledContainerMetadataLocked(
         _ metadata: CRIShimContainerMetadata,
         purpose: ContainerObservationPurpose
-    ) async throws -> (metadata: CRIShimContainerMetadata, workloadSnapshot: WorkloadSnapshot?)? {
+    ) async throws -> CRIShimContainerMetadata? {
         if purpose != .status,
             metadata.state == .exited || metadata.state == .removed
         {
-            return (metadata, nil)
+            return metadata
         }
 
         let runtimeSandboxID = try metadataStore.sandbox(id: metadata.sandboxID)?.runtimeSandboxID ?? metadata.sandboxID
@@ -1651,12 +1653,12 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                     "using committed workload state after inspection failed",
                     metadata: ["sandbox": "\(runtimeSandboxID)", "container": "\(metadata.id)", "error": "\(error)"]
                 )
-                return (metadata, nil)
+                return metadata
             }
             if purpose == .status, let sandbox = try? await runtimeManager.inspectSandbox(id: runtimeSandboxID),
                 sandbox.status == .stopping
             {
-                return (metadata, nil)
+                return metadata
             }
             throw error
         }
@@ -1680,14 +1682,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
         if metadata.state == .running, reconciledMetadata.state == .exited {
             await logManager.stop(containerID: metadata.id, removeState: false)
         }
-        let workloadSnapshot: WorkloadSnapshot?
-        switch observation {
-        case .snapshot(let snapshot):
-            workloadSnapshot = snapshot
-        case .missing:
-            workloadSnapshot = nil
-        }
-        return (reconciledMetadata, workloadSnapshot)
+        return reconciledMetadata
     }
 
     private func confirmedWorkloadObservation(
@@ -2263,7 +2258,7 @@ private func hasCompleteRuntimeExit(_ snapshot: WorkloadSnapshot) -> Bool {
         && (snapshot.exitedAt?.timeIntervalSince1970 ?? 0) > 0
 }
 
-func isNotFound(_ error: any Error) -> Bool {
+private func isNotFound(_ error: any Error) -> Bool {
     if CRIShimErrorMapper.disposition(for: error).kind == .notFound {
         return true
     }

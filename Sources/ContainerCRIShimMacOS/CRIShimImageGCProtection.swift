@@ -14,7 +14,6 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
-import ContainerResource
 import Foundation
 
 /// Coordinates image removal with the gap between sandbox admission and metadata persistence.
@@ -33,21 +32,10 @@ public actor CRIShimImageGCProtection {
     }
 
     public func references() async throws -> Set<String> {
-        let snapshots: [SandboxSnapshot]
-        do {
-            snapshots = try await runtimeManager?.listSandboxSnapshots() ?? []
-        } catch  where isNotFound(error) {
-            // A sandbox can disappear between listing and inspection. Rebuild the entire
-            // inventory once. Never authorize removal using a partial set of references.
-            try Task.checkCancellation()
-            snapshots = try await runtimeManager?.listSandboxSnapshots() ?? []
-        }
-        let runtimeReferences = try snapshots.flatMap { snapshot -> [String] in
-            guard let configuration = snapshot.configuration else {
-                throw CRIShimError.unavailable("cannot determine sandbox image references")
-            }
-            return [configuration.image.reference, configuration.image.digest]
-        }
+        // References come from the same inventory as the IDs. A second per-VM lookup
+        // could block on boot or fail after concurrent removal.
+        let configurations = try await runtimeManager?.listSandboxConfigurations() ?? []
+        let runtimeReferences = configurations.flatMap { [$0.image.reference, $0.image.digest] }
         let sandboxes = try metadataStore?.listSandboxes() ?? []
         return configuredReferences.union(preparing.keys).union(sandboxes.map(\.sandboxImage)).union(runtimeReferences)
     }

@@ -82,6 +82,8 @@ public protocol CRIShimRuntimeManaging: Sendable {
         id: String
     ) async throws -> SandboxSnapshot
 
+    func listSandboxConfigurations() async throws -> [SandboxConfiguration]
+
     func listSandboxSnapshots() async throws -> [SandboxSnapshot]
 
     func createWorkload(
@@ -128,6 +130,21 @@ public protocol CRIShimRuntimeManaging: Sendable {
         sandboxID: String,
         port: UInt32
     ) async throws -> FileHandle
+}
+
+extension CRIShimRuntimeManaging {
+    public func listSandboxConfigurations() async throws -> [SandboxConfiguration] {
+        try await listSandboxSnapshots().map { try $0.requiredConfiguration() }
+    }
+}
+
+extension SandboxSnapshot {
+    func requiredConfiguration() throws -> SandboxConfiguration {
+        guard let configuration else {
+            throw CRIShimError.unavailable("cannot determine sandbox image references")
+        }
+        return configuration
+    }
 }
 
 public struct CRIShimTerminalSize: Sendable, Equatable {
@@ -332,12 +349,19 @@ public struct ContainerKitCRIShimRuntimeManager: CRIShimRuntimeManaging {
         try await kit.inspectSandbox(id: id)
     }
 
+    public func listSandboxConfigurations() async throws -> [SandboxConfiguration] {
+        try await kit.listContainers().compactMap { container in
+            guard container.configuration.macosGuest != nil else { return nil }
+            return SandboxConfiguration(containerConfiguration: container.configuration)
+        }
+    }
+
     public func listSandboxSnapshots() async throws -> [SandboxSnapshot] {
-        let containers = try await kit.listContainers()
+        let configurations = try await listSandboxConfigurations()
         var snapshots: [SandboxSnapshot] = []
-        snapshots.reserveCapacity(containers.count)
-        for container in containers where container.configuration.macosGuest != nil {
-            snapshots.append(try await kit.inspectSandbox(id: container.id))
+        snapshots.reserveCapacity(configurations.count)
+        for configuration in configurations {
+            snapshots.append(try await kit.inspectSandbox(id: configuration.id))
         }
         return snapshots
     }

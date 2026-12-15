@@ -68,9 +68,18 @@ public struct CRIShimImageFilesystemUsage: Equatable, Sendable {
 
 public protocol CRIShimImageManaging: Sendable {
     func listImages() async throws -> [CRIShimImageRecord]
+    func listImages(matching reference: String?, protectedReferences: Set<String>) async throws -> [CRIShimImageRecord]
     func pullImage(reference: String, authentication: CRIShimImagePullAuthentication?) async throws -> CRIShimImageRecord
     func removeImages(references: [String]) async throws
     func imageFilesystemUsage() async throws -> CRIShimImageFilesystemUsage
+}
+
+extension CRIShimImageManaging {
+    public func listImages(matching reference: String?, protectedReferences: Set<String>) async throws -> [CRIShimImageRecord] {
+        let records = try await pinCRIInfrastructureImages(listImages(), protectedReferences: protectedReferences)
+        guard let reference else { return records }
+        return records.filter { $0.matches(reference: reference) }
+    }
 }
 
 public struct ContainerKitCRIShimImageManager: CRIShimImageManaging {
@@ -81,9 +90,37 @@ public struct ContainerKitCRIShimImageManager: CRIShimImageManaging {
     }
 
     public func listImages() async throws -> [CRIShimImageRecord] {
-        var records = [CRIShimImageRecord]()
-        for image in try await kit.listImages() {
-            records.append(try await CRIShimImageRecord.resolve(image: image))
+        try await listImages(matching: nil, protectedReferences: [])
+    }
+
+    public func listImages(matching reference: String?, protectedReferences: Set<String>) async throws -> [CRIShimImageRecord] {
+        try await Self.resolve(kit.listImages(), matching: reference, protectedReferences: protectedReferences)
+    }
+
+    static func resolve(_ images: [ClientImage], matching reference: String?, protectedReferences: Set<String>) async throws -> [CRIShimImageRecord] {
+        // Pin across aliases before narrowing the inventory. Only matching images need OCI content reads.
+        let inventory = pinCRIInfrastructureImages(images.map(CRIShimImageRecord.init(image:)), protectedReferences: protectedReferences)
+        let indices = inventory.indices.filter { i in
+            guard let reference else { return true }
+            return inventory[i].matches(reference: reference)
+        }
+        var records = indices.map { inventory[$0] }
+        // Bound concurrent content-service requests and keep the inventory's order for digest lookups.
+        try await withThrowingTaskGroup(of: (Int, CRIShimImageRecord).self) { group in
+            for (position, i) in indices.enumerated() {
+                if position >= 4, let (index, record) = try await group.next() {
+                    records[index] = record
+                }
+                try Task.checkCancellation()
+                group.addTask {
+                    var record = try await CRIShimImageRecord.resolve(image: images[i])
+                    record.pinned = inventory[i].pinned
+                    return (position, record)
+                }
+            }
+            for try await (index, record) in group {
+                records[index] = record
+            }
         }
         return records
     }
@@ -188,10 +225,10 @@ extension CRIShimImageRecord {
 
     static func resolve(image: ContainerAPIClient.ClientImage) async throws -> CRIShimImageRecord {
         var record = CRIShimImageRecord(image: image)
-        record.size = UInt64(max(0, try await ClientImage.getFullImageSize(image: image)))
-        let platform = Platform(arch: "arm64", os: "darwin")
-        record.annotations = try await image.resolvedAnnotations(for: platform)
-        if let manifest = try? await image.manifest(for: platform),
+        let details = try await image.resolvedDetails(for: Platform(arch: "arm64", os: "darwin"))
+        record.size = UInt64(max(0, details.size))
+        record.annotations = details.annotations
+        if let manifest = details.manifest,
             manifest.annotations?[MacOSDiskChain.versionAnnotation] != nil,
             case .derived(_, _, let chain) = try MacOSImageLayers(manifest: manifest)
         {

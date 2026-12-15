@@ -54,7 +54,10 @@ public struct ClientImage: Sendable {
 
     /// Returns the manifest for the specified platform.
     public func manifest(for platform: Platform) async throws -> Manifest {
-        let desc = try await manifestDescriptor(for: platform)
+        try await manifest(for: manifestDescriptor(for: platform))
+    }
+
+    private func manifest(for desc: Descriptor) async throws -> Manifest {
         guard let content: Content = try await contentStore.get(digest: desc.digest) else {
             throw ContainerizationError(.notFound, message: "content with digest \(desc.digest)")
         }
@@ -73,18 +76,27 @@ public struct ClientImage: Sendable {
 
     /// Returns annotations resolved from the image descriptor and the selected platform manifest.
     package func resolvedAnnotations(for platform: Platform) async throws -> [String: String] {
-        var annotations = self.descriptor.annotations ?? [:]
-        guard let manifestDescriptor = try await matchingManifestDescriptor(for: platform) else {
-            return annotations
-        }
-        guard let content: Content = try await contentStore.get(digest: manifestDescriptor.digest) else {
-            throw ContainerizationError(.notFound, message: "content with digest \(manifestDescriptor.digest)")
-        }
-        let manifest: Manifest = try content.decode()
+        try await platformDetails(for: platform, in: index()).annotations
+    }
 
-        annotations.merge(manifest.annotations ?? [:]) { _, manifestValue in manifestValue }
-        annotations.merge(manifestDescriptor.annotations ?? [:]) { _, descriptorValue in descriptorValue }
-        return annotations
+    private func platformDetails(for platform: Platform, in index: Index) async throws -> (annotations: [String: String], loaded: (digest: String, manifest: Manifest)?) {
+        var annotations = descriptor.annotations ?? [:]
+        guard let selected = matchingManifestDescriptor(for: platform, in: index) else {
+            return (annotations, nil)
+        }
+        let manifest = try await manifest(for: selected)
+        annotations.merge(manifest.annotations ?? [:]) { _, value in value }
+        annotations.merge(selected.annotations ?? [:]) { _, value in value }
+        return (annotations, (selected.digest, manifest))
+    }
+
+    /// Resolve a listing from one index read. The first available platform for size
+    /// accounting may differ from the platform requested for annotations.
+    package func resolvedDetails(for platform: Platform) async throws -> (size: Int64, annotations: [String: String], manifest: Manifest?) {
+        let index = try await index()
+        let details = try await platformDetails(for: platform, in: index)
+        let size = await fullImageSize(in: index, using: details.loaded)
+        return (size, details.annotations, details.loaded?.manifest)
     }
 
     /// Exports a macOS sandbox image into a runnable local VM image directory.
@@ -223,14 +235,14 @@ public struct ClientImage: Sendable {
     }
 
     private func manifestDescriptor(for platform: Platform) async throws -> Descriptor {
-        guard let descriptor = try await matchingManifestDescriptor(for: platform) else {
+        guard let descriptor = try await matchingManifestDescriptor(for: platform, in: index()) else {
             throw ContainerizationError(.unsupported, message: "platform \(platform.description)")
         }
         return descriptor
     }
 
-    private func matchingManifestDescriptor(for platform: Platform) async throws -> Descriptor? {
-        try await index().manifests.first { descriptor in
+    private func matchingManifestDescriptor(for platform: Platform, in index: Index) -> Descriptor? {
+        index.manifests.first { descriptor in
             // The arm64 variant comparison can match before checking the OS.
             descriptor.platform?.os == platform.os && descriptor.platform == platform
         }
@@ -408,24 +420,25 @@ extension ClientImage {
     /// - Returns: The full image size in bytes.
     /// - Throws: An error if the image cannot be retrieved.
     public static func getFullImageSize(image: ClientImage) async throws -> Int64 {
-        for descriptor in try await image.index().manifests {
-            if let referenceType = descriptor.annotations?["vnd.docker.reference.type"],
-                referenceType == "attestation-manifest"
-            {
-                continue
-            }
+        try await image.fullImageSize(in: image.index())
+    }
 
-            guard let platform = descriptor.platform else {
-                continue
-            }
+    private func fullImageSize(in index: Index, using loaded: (digest: String, manifest: Manifest)? = nil) async -> Int64 {
+        for descriptor in index.manifests {
+            guard descriptor.annotations?["vnd.docker.reference.type"] != "attestation-manifest",
+                let platform = descriptor.platform,
+                let selected = matchingManifestDescriptor(for: platform, in: index)
+            else { continue }
 
-            do {
-                let manifest = try await image.manifest(for: platform)
-                return
-                    descriptor.size + manifest.config.size + manifest.layers.reduce(0) { $0 + $1.size }
-            } catch {
+            let manifest: Manifest
+            if let loaded, selected.digest == loaded.digest {
+                manifest = loaded.manifest
+            } else if let available = try? await self.manifest(for: selected) {
+                manifest = available
+            } else {
                 continue
             }
+            return descriptor.size + manifest.config.size + manifest.layers.reduce(0) { $0 + $1.size }
         }
         return 0
     }

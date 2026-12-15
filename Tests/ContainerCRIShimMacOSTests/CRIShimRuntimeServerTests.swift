@@ -172,6 +172,38 @@ struct CRIShimRuntimeServerTests {
     }
 
     @Test
+    func imageProtectionRefreshesDisappearingSandboxOnceAndKeepsLiveReferences() async throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = try makeSandboxConfiguration(id: "live")
+        let runtime = RecordingRuntimeManager(
+            execSyncResult: ExecSyncResult(exitCode: 0, stdout: Data(), stderr: Data()),
+            logRootURL: root,
+            sandboxSnapshots: ["live": SandboxSnapshot(configuration: configuration, status: .running, networks: [], containers: [])]
+        )
+        let missing = ContainerizationError(
+            .internalError, message: "failed to inspect sandbox",
+            cause: ContainerizationError(.notFound, message: "container with ID old not found")
+        )
+        let protection = CRIShimImageGCProtection(runtimeManager: runtime)
+        runtime.sandboxListErrors = [missing]
+        let references = try await protection.references()
+        #expect(references.contains(configuration.image.digest))
+        #expect(references.contains(configuration.image.reference))
+
+        // Neither repeated disappearance nor an unrelated inspection error may allow removal.
+        runtime.sandboxListErrors = [missing, missing]
+        await #expect(throws: ContainerizationError.self) {
+            try await protection.withRemoval { _ in Issue.record("removed with incomplete inventory") }
+        }
+        #expect(runtime.sandboxListErrors.isEmpty)
+        runtime.sandboxListErrors = [CRIShimError.unavailable("runtime offline")]
+        await #expect(throws: CRIShimError.self) {
+            try await protection.withRemoval { _ in Issue.record("removed after inspection failure") }
+        }
+    }
+
+    @Test
     func runtimeSandboxDigestProtectsRetaggedImageAndMissingConfigurationBlocksRemoval() async throws {
         let root = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -5476,6 +5508,57 @@ struct CRIShimRuntimeServerTests {
         #expect(try metadataStore.sandbox(id: "sandbox-1")?.state == .running)
     }
 
+    @Test(arguments: [true, false])
+    func observationPreservesCreatedUntilStartOrSandboxStop(start: Bool) async throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeRunningLifecycleMetadataStore(at: root, sandboxState: .ready, containerState: .created)
+        var staged = makeLifecycleWorkloadSnapshot(status: .stopped)
+        staged.startedDate = nil
+        let runtime = RecordingRuntimeManager(
+            execSyncResult: ExecSyncResult(exitCode: 0, stdout: Data(), stderr: Data()),
+            logRootURL: root,
+            sandboxSnapshots: ["sandbox-1": makeLifecycleSandboxSnapshot(status: .stopped, workloads: [staged])],
+            workloadSnapshots: ["container-1": staged]
+        )
+        try await withLifecycleRuntimeClient(stateDirectory: root, metadataStore: store, runtimeManager: runtime) { client in
+            let list = try await client.listContainers(.init())
+            #expect(list.containers.map(\.state) == [.containerCreated])
+            let running = try await client.listContainers(.with { $0.filter.state.state = .containerRunning })
+            #expect(running.containers.isEmpty)
+            let status = try await client.containerStatus(.with { $0.containerID = "container-1" })
+            #expect(status.status.state == .containerCreated)
+            #expect(try store.container(id: "container-1")?.exitCode == nil)
+            if start {
+                _ = try await client.startContainer(.with { $0.containerID = "container-1" })
+                #expect(try store.container(id: "container-1")?.state == .running)
+            } else {
+                _ = try await client.stopPodSandbox(.with { $0.podSandboxID = "sandbox-1" })
+                #expect(try store.container(id: "container-1")?.state == .exited)
+            }
+        }
+    }
+
+    @Test
+    func preStartSnapshotDoesNotMaskExitEvidence() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeRunningLifecycleMetadataStore(at: root, containerState: .created)
+        let created = try #require(try store.container(id: "container-1"))
+        var snapshot = makeLifecycleWorkloadSnapshot(status: .stopped)
+        #expect(created.applying(workloadSnapshot: snapshot).state == .exited)
+        snapshot.startedDate = nil
+        #expect(created.applying(workloadSnapshot: snapshot).state == .created)
+        var running = created
+        running.state = .running
+        #expect(running.applying(workloadSnapshot: snapshot).state == .exited)
+        snapshot.exitCode = 137
+        #expect(created.applying(workloadSnapshot: snapshot).exitCode == 137)
+        snapshot.exitCode = nil
+        snapshot.exitedAt = Date()
+        #expect(created.applying(workloadSnapshot: snapshot).state == .exited)
+    }
+
     @Test
     func stoppedSandboxSnapshotPreservesReadyWithCreatedWorkload() async throws {
         let stateDirectory = makeTemporaryDirectory()
@@ -7269,8 +7352,11 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
         return snapshot
     }
 
+    var sandboxListErrors: [any Error] = []
+
     func listSandboxSnapshots() async throws -> [SandboxSnapshot] {
-        sandboxSnapshots.values.sorted {
+        if !sandboxListErrors.isEmpty { throw sandboxListErrors.removeFirst() }
+        return sandboxSnapshots.values.sorted {
             ($0.configuration?.id ?? "") < ($1.configuration?.id ?? "")
         }
     }

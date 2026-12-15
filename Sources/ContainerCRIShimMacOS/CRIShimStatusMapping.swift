@@ -600,11 +600,17 @@ extension CRIShimSandboxMetadata {
 }
 
 extension CRIShimContainerMetadata {
+    // Runtime reports a staged workload as stopped until it starts its first process.
+    func isPreStartSnapshot(_ snapshot: WorkloadSnapshot) -> Bool {
+        state == .created && startedAt == nil && snapshot.status == .stopped
+            && snapshot.startedDate == nil && snapshot.exitedAt == nil && snapshot.exitCode == nil
+    }
+
     func applying(
         workloadSnapshot: WorkloadSnapshot?,
         observedAt: Date = Date()
     ) -> CRIShimContainerMetadata {
-        guard let workloadSnapshot else {
+        guard let workloadSnapshot, !isPreStartSnapshot(workloadSnapshot) else {
             return self
         }
 

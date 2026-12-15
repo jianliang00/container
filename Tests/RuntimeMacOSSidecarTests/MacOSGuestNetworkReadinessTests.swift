@@ -76,7 +76,37 @@ struct MacOSGuestNetworkReadinessTests {
     }
 
     @Test
-    func transportFailureIsNotRetried() async {
+    func inventoryTimeoutRetriesWithRemainingBudget() async throws {
+        let probe = Probe(["timeout", Self.inventory(Self.first)])
+        try await MacOSGuestNetworkReadiness.wait(
+            expectedMACAddresses: [Self.first], timeoutSeconds: 1, pollIntervalSeconds: 0.001,
+            observe: { budget in
+                let output = await probe.observe(budget)
+                if output == "timeout" { throw POSIXError(.ETIMEDOUT) }
+                return output
+            }
+        )
+        let budgets = await probe.budgets
+        try #require(budgets.count == 2)
+        #expect(budgets[1] > 0 && budgets[1] < budgets[0])
+    }
+
+    @Test
+    func repeatedInventoryTimeoutsExpireAtReadinessDeadline() async {
+        do {
+            try await MacOSGuestNetworkReadiness.wait(
+                expectedMACAddresses: [Self.first], timeoutSeconds: 0.03, pollIntervalSeconds: 0.005,
+                observe: { _ in throw POSIXError(.ETIMEDOUT) }
+            )
+            Issue.record("accepted an unavailable inventory")
+        } catch let error as ContainerizationError {
+            #expect(error.code == .timeout)
+            #expect(error.message.contains("inventory timed out"))
+        } catch { Issue.record("unexpected error: \(error)") }
+    }
+
+    @Test
+    func connectionResetIsNotRetried() async {
         let probe = Probe([Self.unrelated])
         await #expect(throws: POSIXError(.ECONNRESET)) {
             try await MacOSGuestNetworkReadiness.wait(expectedMACAddresses: [Self.first]) { budget in

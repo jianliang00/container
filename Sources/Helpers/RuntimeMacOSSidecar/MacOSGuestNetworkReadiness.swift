@@ -41,12 +41,18 @@ enum MacOSGuestNetworkReadiness {
             guard now < deadline else { break }
             let remaining = now.duration(to: deadline).components
             let remainingSeconds = Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18
-            let output = try await observe(min(10, remainingSeconds))
-            try Task.checkCancellation()
-            guard clock.now < deadline else { break }
-            let observed = interfaces(from: output)
-            if expected.isSubset(of: Set(observed.map(\.mac))) { return }
-            lastInventory = observed.map { "\($0.name)=\($0.mac)" }.joined(separator: ",")
+            do {
+                let output = try await observe(min(10, remainingSeconds))
+                try Task.checkCancellation()
+                guard clock.now < deadline else { break }
+                let observed = interfaces(from: output)
+                if expected.isSubset(of: Set(observed.map(\.mac))) { return }
+                lastInventory = observed.map { "\($0.name)=\($0.mac)" }.joined(separator: ",")
+            } catch let error as POSIXError where error.code == .ETIMEDOUT {
+                // A read-only inventory attempt can expire before the overall readiness deadline.
+                try Task.checkCancellation()
+                lastInventory = "inventory timed out"
+            }
             attempt += 1
             onNotReady(attempt, lastInventory)
             if pollIntervalSeconds > 0 {

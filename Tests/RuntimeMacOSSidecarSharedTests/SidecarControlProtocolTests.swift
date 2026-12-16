@@ -22,6 +22,27 @@ import Testing
 
 struct SidecarControlProtocolTests {
     @Test
+    func temporaryStartsReserveAckTimeWithinTheOverallDeadline() {
+        let temporary = MacOSSidecarExecRequestPayload(executable: "/bin/true")
+        let durable = MacOSSidecarExecRequestPayload(executable: "/bin/true", durableExecutionID: "workload")
+        let bounded: Set<String> = [MacOSGuestProcessProtocol.boundedProcessStartV1]
+
+        #expect(temporary.startTimeout == 20)
+        #expect(temporary.startDispatchTimeout == 17)
+        #expect(temporary.startAckTimeout(remainingSeconds: 15.6, capabilities: bounded) == 15.6)
+        #expect(temporary.startAckTimeout(remainingSeconds: 5.6, capabilities: bounded) == 5.6)
+        #expect(temporary.startResponseTimeout == 22)
+        #expect(durable.startTimeout == 10)
+        #expect(durable.startDispatchTimeout == 10)
+        #expect(durable.startAckTimeout(remainingSeconds: 5.6, capabilities: bounded) == 5.6)
+        #expect(durable.startResponseTimeout == 12)
+        for request in [temporary, durable] {
+            #expect(request.startAckTimeout(remainingSeconds: 5.6, capabilities: []) == 3)
+            #expect(request.startAckTimeout(remainingSeconds: 1, capabilities: []) == 1)
+        }
+    }
+
+    @Test
     func eventSubscriptionMethodRoundTrips() throws {
         let request = MacOSSidecarRequest(requestID: "events", method: .eventsSubscribe)
         let decoded = try JSONDecoder().decode(MacOSSidecarRequest.self, from: JSONEncoder().encode(request))

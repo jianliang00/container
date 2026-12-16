@@ -58,32 +58,24 @@ enum ExecSyncRunner {
         do {
             let process = try await createProcess([stdinRead, stdoutWrite, stderrWrite])
 
-            do {
-                try await process.start()
-                try? stdinRead?.close()
-                try stdoutWrite.close()
-                try stderrWrite.close()
+            try await process.start()
+            try? stdinRead?.close()
+            try stdoutWrite.close()
+            try stderrWrite.close()
 
-                let exitCode = try await waitForExit(process, timeout: timeout)
-                let stdout = try await stdoutReader.value
-                let stderr = try await stderrReader.value
-                _ = await stdinWriter?.result
+            let exitCode = try await waitForExit(process, timeout: timeout)
+            let stdout = try await stdoutReader.value
+            let stderr = try await stderrReader.value
+            _ = await stdinWriter?.result
 
-                return ExecSyncResult(
-                    exitCode: exitCode,
-                    stdout: stdout,
-                    stderr: stderr
-                )
-            } catch {
-                stdoutReader.cancel()
-                stderrReader.cancel()
-                _ = await stdinWriter?.result
-                _ = try? await stdoutReader.value
-                _ = try? await stderrReader.value
-                throw error
-            }
+            return ExecSyncResult(
+                exitCode: exitCode,
+                stdout: stdout,
+                stderr: stderr
+            )
         } catch {
             try? stdinRead?.close()
+            // Close our pipe ends before waiting for blocking reads to observe EOF.
             try? stdinWrite?.close()
             try? stdoutWrite.close()
             try? stderrWrite.close()

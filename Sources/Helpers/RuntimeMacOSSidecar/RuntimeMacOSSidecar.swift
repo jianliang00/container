@@ -2743,7 +2743,7 @@ final class SidecarControlServer: @unchecked Sendable {
     private let eventClientLock = NSLock()
     private let processLock = NSLock()
     private let checkpointAdmissionLock = NSLock()
-    private let filesystemRequestTimeoutSeconds: TimeInterval
+    private let filesystemTimeoutOverride: TimeInterval?
     private var pendingFilesystemBegins = 0
     private let processReconnectQueue = DispatchQueue(
         label: "container.runtime.macos.sidecar.process-reconnect",
@@ -2777,7 +2777,7 @@ final class SidecarControlServer: @unchecked Sendable {
         processOutputBufferCapacity: Int = 4 * 1024 * 1024,
         processOutputDrainTimeout: TimeInterval = 2,
         controlWriteTimeoutMilliseconds: Int32 = 1_000,
-        filesystemRequestTimeoutSeconds: TimeInterval = 8
+        filesystemRequestTimeoutSeconds: TimeInterval? = nil
     ) {
         self.socketPath = socketPath
         self.service = service
@@ -2786,7 +2786,7 @@ final class SidecarControlServer: @unchecked Sendable {
         self.processReconnectDelayMicroseconds = processReconnectDelayMicroseconds
         self.processOutputBufferCapacity = max(processOutputBufferCapacity, 1)
         self.processOutputDrainTimeout = max(processOutputDrainTimeout, 0)
-        self.filesystemRequestTimeoutSeconds = filesystemRequestTimeoutSeconds
+        self.filesystemTimeoutOverride = filesystemRequestTimeoutSeconds
         self.eventDelivery = SidecarEventDeliveryBuffer(
             log: log,
             maximumEventCount: maximumBufferedEventCount,
@@ -3512,7 +3512,7 @@ final class SidecarControlServer: @unchecked Sendable {
         let fd = try duplicateFilesystemDescriptor(session.fd, stateLock: session.stateLock, isClosed: { session.closed })
         defer { Darwin.close(fd) }
         return try exchangeFilesystemFrame(
-            frame, fd: fd, txID: session.txID, deadline: sidecarReadDeadline(timeoutSeconds: filesystemRequestTimeoutSeconds)
+            frame, fd: fd, txID: session.txID, deadline: filesystemDeadline()
         )
     }
 
@@ -3736,13 +3736,19 @@ final class SidecarControlServer: @unchecked Sendable {
         try session.send(frame)
     }
 
-    private func exchangeFilesystemFrame(_ frame: SidecarGuestAgentFrame, with session: FSTransferSession) throws {
+    private func filesystemDeadline(_ timeout: MacOSSidecarFSTimeout = .standard) -> UInt64 {
+        sidecarReadDeadline(timeoutSeconds: filesystemTimeoutOverride ?? timeout.rawValue)
+    }
+
+    private func exchangeFilesystemFrame(
+        _ frame: SidecarGuestAgentFrame, with session: FSTransferSession, timeout: MacOSSidecarFSTimeout = .standard
+    ) throws {
         session.writeLock.lock()
         defer { session.writeLock.unlock() }
         let fd = try duplicateFilesystemDescriptor(session.fd, stateLock: session.stateLock, isClosed: { session.closed })
         defer { Darwin.close(fd) }
         _ = try exchangeFilesystemFrame(
-            frame, fd: fd, txID: session.txID, deadline: sidecarReadDeadline(timeoutSeconds: filesystemRequestTimeoutSeconds)
+            frame, fd: fd, txID: session.txID, deadline: filesystemDeadline(timeout)
         )
     }
 
@@ -3772,7 +3778,7 @@ final class SidecarControlServer: @unchecked Sendable {
     private func startFSTransfer(port: UInt32, clientFD: Int32, payload: MacOSSidecarFSBeginRequestPayload) throws {
         try beginFilesystemAdmission()
         defer { endFilesystemAdmission() }
-        let deadline = sidecarReadDeadline(timeoutSeconds: filesystemRequestTimeoutSeconds)
+        let deadline = filesystemDeadline(payload.timeout)
 
         logFS(
             "begin",
@@ -3860,7 +3866,7 @@ final class SidecarControlServer: @unchecked Sendable {
                 "digest": payload.digest ?? "-",
             ]
         )
-        try exchangeFilesystemFrame(.fsEnd(payload), with: session)
+        try exchangeFilesystemFrame(.fsEnd(payload), with: session, timeout: payload.timeout)
     }
 
     // MARK: - Read direction operations
@@ -3868,7 +3874,7 @@ final class SidecarControlServer: @unchecked Sendable {
     private func startFSRead(port: UInt32, clientFD: Int32, payload: MacOSSidecarFSReadBeginRequestPayload) throws -> MacOSSidecarFSReadBeginResponsePayload {
         try beginFilesystemAdmission()
         defer { endFilesystemAdmission() }
-        let deadline = sidecarReadDeadline(timeoutSeconds: filesystemRequestTimeoutSeconds)
+        let deadline = filesystemDeadline()
 
         log.info(
             "filesystem read begin",
@@ -3941,7 +3947,7 @@ final class SidecarControlServer: @unchecked Sendable {
 
     private func listDir(port: UInt32, path: String, txID: String) throws -> [MacOSSidecarFSListDirEntry] {
         log.info("filesystem listdir", metadata: ["tx_id": "\(txID)", "path": "\(path)", "port": "\(port)"])
-        let deadline = sidecarReadDeadline(timeoutSeconds: filesystemRequestTimeoutSeconds)
+        let deadline = filesystemDeadline()
         let fd = try connectFilesystemStream(port: port, deadline: deadline).fd
         defer {
             _ = Darwin.shutdown(fd, SHUT_RDWR)

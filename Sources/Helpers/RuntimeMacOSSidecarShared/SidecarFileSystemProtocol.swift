@@ -16,6 +16,15 @@
 
 import Foundation
 
+// Committing a file or volume includes guest-side verification and publication.
+package enum MacOSSidecarFSTimeout: TimeInterval {
+    case standard = 8
+    case commit = 15
+
+    // Allow the sidecar to return the result before the client closes the stream.
+    package var responseTimeout: TimeInterval { rawValue + 2 }
+}
+
 public enum MacOSSidecarFSOperation: String, Codable, Sendable {
     case writeFile = "write_file"
     case projectedVolume = "projected_volume"
@@ -41,6 +50,8 @@ public struct MacOSSidecarFSBeginRequestPayload: Codable, Sendable {
     public let overwrite: Bool
     public let inlineData: Data?
     public let autoCommit: Bool
+
+    package var timeout: MacOSSidecarFSTimeout { autoCommit ? .commit : .standard }
 
     public init(
         txID: String,
@@ -87,6 +98,8 @@ public struct MacOSSidecarFSEndRequestPayload: Codable, Sendable {
     public let txID: String
     public let action: MacOSSidecarFSEndAction
     public let digest: String?
+
+    package var timeout: MacOSSidecarFSTimeout { action == .commit ? .commit : .standard }
 
     public init(txID: String, action: MacOSSidecarFSEndAction, digest: String? = nil) {
         self.txID = txID

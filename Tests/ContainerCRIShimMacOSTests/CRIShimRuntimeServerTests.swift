@@ -5681,6 +5681,42 @@ struct CRIShimRuntimeServerTests {
     }
 
     @Test
+    func listsPreserveSandboxDuringAdmission() async throws {
+        let directory = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try CRIShimMetadataStore(rootURL: directory)
+        let runtime = RecordingRuntimeManager(execSyncResult: ExecSyncResult(exitCode: 0, stdout: Data(), stderr: Data()))
+        let creation = RecordingPortForwardCallGate()
+        runtime.beforeCreateSandbox = { await creation.wait() }
+        let image = CRIShimImageRecord(
+            reference: "localhost/macos-sandbox:latest",
+            digest: "sha256:sandbox",
+            size: 16384,
+            annotations: ["org.apple.container.macos.image.role": "sandbox"]
+        )
+        try await withLifecycleRuntimeClient(stateDirectory: directory, metadataStore: store, runtimeManager: runtime, images: [image]) { client in
+            defer { creation.release() }
+            let admission = Task {
+                try await client.runPodSandbox(
+                    .with {
+                        $0.runtimeHandler = "macos"
+                        $0.config.metadata.uid = "pending-uid"
+                        $0.config.metadata.name = "pending"
+                        $0.config.metadata.namespace = "default"
+                    })
+            }
+            try await waitForCondition(description: "sandbox creation") { creation.hasEntered }
+            let listed = try await client.listPodSandbox(.init(), callOptions: CallOptions(timeLimit: .timeout(.seconds(2))))
+            #expect(listed.items.map(\.state) == [.sandboxNotready])
+            #expect(runtime.inspectSandboxCalls.isEmpty)
+            #expect(try store.listSandboxes().map(\.state) == [.pending])
+            creation.release()
+            let response = try await admission.value
+            #expect(try store.sandbox(id: response.podSandboxID)?.state == .ready)
+        }
+    }
+
+    @Test
     func listsReturnCommittedStateDuringColdStart() async throws {
         let directory = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -7107,6 +7143,7 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
     var streamExecExitCode: Int32 = 0
     var streamExecWaitsForStartPermission = false
     var streamExecRejectsResizeBeforeStart = false
+    var beforeCreateSandbox: (@Sendable () async -> Void)?
     var createSandboxHook: (@Sendable () throws -> Void)?
     var startSandboxHook: (@Sendable () async throws -> Void)?
     var startSandboxFailureSnapshot: SandboxSnapshot?
@@ -7198,6 +7235,7 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
     func createSandbox(
         configuration: ContainerConfiguration
     ) async throws {
+        await beforeCreateSandbox?()
         sandboxSnapshots[configuration.id] = SandboxSnapshot(
             configuration: SandboxConfiguration(containerConfiguration: configuration),
             status: .stopped,

@@ -335,15 +335,19 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             imageParentCount: sandboxImage.nativeASIFParentCount
         )
         let provision = {
-            try await self.provisionPodSandbox(
-                request: request,
-                handler: handler,
-                sandboxImage: sandboxImage,
-                networkMTUOverride: networkMTUOverride,
-                machineState: machineState,
-                proposedSandboxID: proposedSandboxID,
-                admissionAttemptID: admissionAttemptID
-            )
+            // The pending record is visible before the runtime registers the sandbox.
+            // Keep concurrent reconciliation from treating that gap as confirmed removal.
+            try await self.withSandboxLifecycleLock(id: proposedSandboxID) {
+                try await self.provisionPodSandbox(
+                    request: request,
+                    handler: handler,
+                    sandboxImage: sandboxImage,
+                    networkMTUOverride: networkMTUOverride,
+                    machineState: machineState,
+                    proposedSandboxID: proposedSandboxID,
+                    admissionAttemptID: admissionAttemptID
+                )
+            }
         }
         guard let resolved = machineState.machineState else {
             return try await provision()

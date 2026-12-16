@@ -841,7 +841,9 @@ extension MacOSSandboxService {
                         )
                     )
                 }
-                guard shouldRetrySidecarProcessStart(error), attempt < maxAttempts else {
+                // The sidecar retries readiness before dispatch. A lost response
+                // here can mean a legacy command has already been executed.
+                guard request.durableExecutionID != nil, shouldRetrySidecarProcessStart(error), attempt < maxAttempts else {
                     throw error
                 }
                 try? await Task.sleep(nanoseconds: 500_000_000)

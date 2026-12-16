@@ -441,6 +441,40 @@ struct MacOSSandboxServiceWaiterTests {
     }
 
     @Test
+    func temporaryProcessStartDoesNotReplayAnUnacknowledgedCommand() async throws {
+        let tempRoot = makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let service = makeSandboxService(root: tempRoot)
+        try await service.testingPrepareSandbox(baseContainerConfiguration())
+
+        let processID = "exec-unknown-ack"
+        let socketPath = "/tmp/exec-ack-\(UUID().uuidString.prefix(8)).sock"
+        let server = try RecordingExecSidecarServer(
+            socketPath: socketPath,
+            processStartFailures: [
+                processID: .init(code: "timeout", message: "timed out waiting for guest-agent process start ack")
+            ]
+        )
+        defer { server.stop() }
+        server.start()
+        await service.testingInstallSidecarClient(socketPath: socketPath)
+        try await service.testingCreateProcess(processID, config: makeProcessConfiguration(executable: "/bin/true"))
+
+        do {
+            try await service.testingStartProcess(processID)
+            Issue.record("unconfirmed start was reported as successful")
+        } catch let error as ContainerizationError {
+            #expect(error.code == .timeout)
+        }
+
+        server.stop()
+        try server.waitForCompletion()
+        let starts = server.recordedRequests().filter { $0.method == .processStart && $0.processID == processID }
+        #expect(starts.count == 1)
+        #expect(starts.first?.exec?.durableExecutionID == nil)
+    }
+
+    @Test
     func workloadInspectUsesExternalIDWhenMappedToInternalSession() async throws {
         let tempRoot = makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: tempRoot) }
@@ -1504,6 +1538,7 @@ private final class RecordingExecSidecarServer: @unchecked Sendable {
                     closeIfValid(ownedClientFD)
                 }
 
+                var failures = processStartFailures
                 while true {
                     let envelope = try MacOSSidecarSocketIO.readJSONFrame(MacOSSidecarEnvelope.self, fd: accepted)
                     guard envelope.kind == .request, let request = envelope.request else {
@@ -1513,7 +1548,7 @@ private final class RecordingExecSidecarServer: @unchecked Sendable {
 
                     if request.method == .processStart,
                         let processID = request.processID,
-                        let failure = processStartFailures[processID]
+                        let failure = failures.removeValue(forKey: processID)
                     {
                         try writeResponse(
                             .failure(

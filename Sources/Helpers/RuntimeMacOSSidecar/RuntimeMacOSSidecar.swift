@@ -4100,13 +4100,10 @@ final class SidecarControlServer: @unchecked Sendable {
             )
             trace.record(.sent)
             let remainingSeconds = Double(try sidecarRemainingReadMilliseconds(until: deadline)) / 1_000
-            let ackBudget =
-                capabilities.contains(MacOSGuestProcessProtocol.boundedProcessStartV1)
-                ? remainingSeconds : min(3, remainingSeconds)
             let handshake = try waitForProcessStartAck(
                 fd: fd,
                 expectedProcessID: guestProcessID,
-                timeoutSeconds: ackBudget
+                timeoutSeconds: exec.startAckTimeout(remainingSeconds: remainingSeconds, capabilities: capabilities)
             )
             trace.record(.ackReceived)
             if !durable { try ensureProcessStartClientConnected(clientFD) }

@@ -226,6 +226,21 @@ public struct MacOSSidecarExecRequestPayload: Codable, Sendable {
     /// at-least-once when the caller does not persist this cursor.
     public let replayCursor: UInt64?
 
+    // Legacy starts cannot be replayed. A bounded guest gets a full startup
+    // window after dispatch even when connecting consumed most of the first one.
+    package func startAckTimeout(remainingSeconds: TimeInterval, capabilities: Set<String>) -> TimeInterval {
+        guard capabilities.contains(MacOSGuestProcessProtocol.boundedProcessStartV1) else {
+            return min(3, remainingSeconds)
+        }
+        return durableExecutionID == nil ? MacOSGuestProcessProtocol.processStartTimeoutSeconds : remainingSeconds
+    }
+
+    // The control client must cover both windows plus the transport and cleanup margin.
+    package var startResponseTimeout: TimeInterval {
+        let window = MacOSGuestProcessProtocol.processStartTimeoutSeconds
+        return (durableExecutionID == nil ? 2 * window : window) + 2
+    }
+
     public init(
         executable: String,
         arguments: [String] = [],

@@ -32,12 +32,12 @@ attempt has at most three seconds. Guest protocol errors and cancellation abort
 startup. Once the clock request is sent, a missing or invalid result fails startup
 without reconnecting or replaying the request.
 
-Process startup uses the same ready-stream recovery before sending any process
-inspection or exec frame. Connection, ready, request write and ACK share its
-existing ten-second startup budget, including admission wait. Ready capabilities
-are preserved when selecting the ACK budget. Failed streams close before another
-opens. This readiness recovery ends before exec is sent; ACK failures return
-through the existing startup failure handling without replaying the request.
+Process startup uses the same ready-stream recovery before sending a process
+inspection or exec frame. Admission, connection, readiness and dispatch share
+ten seconds. A temporary process on a guest advertising `boundedProcessStartV1`
+gets a separate ten seconds for its startup acknowledgement. Durable starts
+use the remaining budget. Older guests have at most three seconds to acknowledge
+within the original deadline. Only durable starts can be retried after dispatch.
 
 The guest listener isolates accepted-client initialization failures. Socket setup
 errors close only that client's descriptors and identify the failing system call
@@ -50,7 +50,9 @@ Guest networking is applied by a dedicated guest network manager. It:
 - writes guest-supported DNS settings (`nameservers`, `domain`, and `searchDomains`)
 - returns the applied interface name and current IP
 
-The guest-agent control channel can become ready before macOS registers the virtual Ethernet interface. Before sending the network configuration request, the sidecar polls a read-only `/sbin/ifconfig -a` inventory until every requested lease MAC is present. This wait has a 30-second monotonic deadline and a one-second polling interval. Each probe has at most ten seconds, capped by the remaining overall time and shared across connection, agent readiness, and output reads. Cancellation and attachment or transport failures abort startup immediately; only a successful inventory missing a requested MAC is retried. Timeout diagnostics contain bounded interface names and MAC addresses.
+The guest-agent control channel can become ready before macOS registers the virtual Ethernet interface. Before sending the network configuration request, the sidecar polls a read-only `/sbin/ifconfig -a` inventory until every requested lease MAC is present. This wait has a 30-second monotonic deadline and a one-second polling interval. Each probe has at most ten seconds, capped by the remaining overall time and shared across connection, agent readiness, and output reads.
+
+A missing MAC or a timeout during the read-only probe triggers another poll within the same deadline. This includes timeouts while connecting to the guest, waiting for the ready frame, or reading the inventory. Cancellation, invalid network attachments, and other errors end the wait immediately. Timeout diagnostics contain a bounded interface summary or an indication that the inventory timed out.
 
 The configuration request is sent once after this readiness check. Network setup does not run through the generic exec path. The guest then waits for the complete effective configuration, including the primary IPv6 route, against a 30-second monotonic deadline. Published addresses alone do not complete this wait. A timeout preserves the last state mismatch and rolls the preferences back through the existing transaction.
 

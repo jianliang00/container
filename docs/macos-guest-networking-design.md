@@ -39,8 +39,11 @@ retain a ten-second deadline and support retries by execution ID. See the
 [process startup timing](macos-guest-workload-user-bootstrap.md) for details.
 
 Filesystem transfers and directory listings retry stream setup only before
-sending their first request. The handshake and the first response share the
-existing eight-second deadline. A missing response does not trigger a replay.
+sending their first request. The handshake and the first response share one
+deadline. An auto-committing `fsBegin` and a committing `fsEnd` each allow
+15 seconds for guest scheduling, verification and publication. Other requests
+retain the eight-second limit. The client allows two additional seconds for
+the sidecar response. A missing response does not trigger a replay.
 
 The guest listener isolates accepted-client initialization failures. Socket setup
 errors close only that client's descriptors and identify the failing system call

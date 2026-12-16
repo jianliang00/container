@@ -22,6 +22,24 @@ import Testing
 
 struct SidecarControlProtocolTests {
     @Test
+    func onlyFilesystemCommitsUseTheLongerDeadline() {
+        let inline = MacOSSidecarFSBeginRequestPayload(txID: "file", op: .writeFile, path: "/file", autoCommit: true)
+        let directory = MacOSSidecarFSBeginRequestPayload(txID: "dir", op: .mkdir, path: "/dir", autoCommit: true)
+        let volume = MacOSSidecarFSBeginRequestPayload(txID: "volume", op: .projectedVolume, path: "/volume")
+        let commit = MacOSSidecarFSEndRequestPayload(txID: "volume", action: .commit)
+        let abort = MacOSSidecarFSEndRequestPayload(txID: "volume", action: .abort)
+
+        for timeout in [inline.timeout, directory.timeout, commit.timeout] {
+            #expect(timeout.rawValue == 15)
+            #expect(timeout.responseTimeout == 17)
+        }
+        for timeout in [volume.timeout, abort.timeout, MacOSSidecarFSTimeout.standard] {
+            #expect(timeout.rawValue == 8)
+            #expect(timeout.responseTimeout == 10)
+        }
+    }
+
+    @Test
     func temporaryStartsReserveAckTimeWithinTheOverallDeadline() {
         let temporary = MacOSSidecarExecRequestPayload(executable: "/bin/true")
         let durable = MacOSSidecarExecRequestPayload(executable: "/bin/true", durableExecutionID: "workload")

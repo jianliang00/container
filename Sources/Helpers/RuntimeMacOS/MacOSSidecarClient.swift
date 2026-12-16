@@ -41,6 +41,7 @@ final class MacOSSidecarClient: @unchecked Sendable {
     private let socketPath: String
     private let log: Logger
     private let requestTimeoutSeconds: TimeInterval
+    private let filesystemTimeoutOverride: TimeInterval?
     private let processStartTimeoutSeconds: TimeInterval?
     private let bootstrapStartTimeoutSeconds: TimeInterval
     private let stateLock = NSLock()
@@ -64,17 +65,18 @@ final class MacOSSidecarClient: @unchecked Sendable {
     init(
         socketPath: String,
         log: Logger,
-        requestTimeoutSeconds: TimeInterval = 10.0,
+        requestTimeoutSeconds: TimeInterval? = nil,
         processStartTimeoutSeconds: TimeInterval? = nil,
         bootstrapStartTimeoutSeconds: TimeInterval? = nil
     ) {
         self.socketPath = socketPath
         self.log = log
-        self.requestTimeoutSeconds = requestTimeoutSeconds
+        self.requestTimeoutSeconds = requestTimeoutSeconds ?? 10
+        self.filesystemTimeoutOverride = requestTimeoutSeconds
         self.processStartTimeoutSeconds = processStartTimeoutSeconds
         self.bootstrapStartTimeoutSeconds =
             bootstrapStartTimeoutSeconds
-            ?? max(requestTimeoutSeconds, Self.defaultBootstrapStartTimeoutSeconds)
+            ?? max(self.requestTimeoutSeconds, Self.defaultBootstrapStartTimeoutSeconds)
     }
 
     deinit {
@@ -421,7 +423,7 @@ final class MacOSSidecarClient: @unchecked Sendable {
     }
 
     func fsBegin(port: UInt32, request payload: MacOSSidecarFSBeginRequestPayload) throws {
-        _ = try requestFilesystem(.init(method: .fsBegin, port: port, fsBegin: payload))
+        _ = try requestFilesystem(.init(method: .fsBegin, port: port, fsBegin: payload), timeout: payload.timeout)
     }
 
     func fsChunk(request payload: MacOSSidecarFSChunkRequestPayload) throws {
@@ -429,7 +431,7 @@ final class MacOSSidecarClient: @unchecked Sendable {
     }
 
     func fsEnd(request payload: MacOSSidecarFSEndRequestPayload) throws {
-        _ = try requestFilesystem(.init(method: .fsEnd, fsEnd: payload))
+        _ = try requestFilesystem(.init(method: .fsEnd, fsEnd: payload), timeout: payload.timeout)
     }
 
     func fsReadBegin(port: UInt32, request payload: MacOSSidecarFSReadBeginRequestPayload) throws -> MacOSSidecarFSReadBeginResponsePayload {
@@ -465,7 +467,7 @@ final class MacOSSidecarClient: @unchecked Sendable {
         }
     }
 
-    private func requestFilesystem(_ request: MacOSSidecarRequest) throws -> MacOSSidecarResponse {
+    private func requestFilesystem(_ request: MacOSSidecarRequest, timeout: MacOSSidecarFSTimeout = .standard) throws -> MacOSSidecarResponse {
         filesystemLock.lock()
         defer { filesystemLock.unlock() }
 
@@ -475,7 +477,7 @@ final class MacOSSidecarClient: @unchecked Sendable {
                 filesystemFD = try connectControlSocket(retries: 1)
                 _ = Darwin.fcntl(filesystemFD, F_SETFD, FD_CLOEXEC)
             }
-            let deadline = DispatchTime.now() + requestTimeoutSeconds
+            let deadline = DispatchTime.now() + (filesystemTimeoutOverride ?? timeout.responseTimeout)
             func remainingMilliseconds() throws -> Int32 {
                 let now = DispatchTime.now().uptimeNanoseconds
                 guard deadline.uptimeNanoseconds > now else { throw POSIXError(.ETIMEDOUT) }

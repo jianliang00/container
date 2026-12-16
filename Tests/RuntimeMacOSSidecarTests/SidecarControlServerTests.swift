@@ -229,9 +229,10 @@ struct SidecarControlServerTests {
     @Test
     func filesystemBeginRecoversReadyTimeoutBeforeSendingAnInlineWrite() throws {
         signal(SIGPIPE, SIG_IGN)
-        let stalled = try makeSocketPair()
+        // Three silent handshakes exceed the standard eight-second file deadline.
+        let stalled = try (0..<3).map { _ in try makeSocketPair() }
         let ready = try makeSocketPair()
-        let pending = LockedValue([stalled.server, ready.server])
+        let pending = LockedValue(stalled.map { $0.server } + [ready.server])
         let socketPath = "/tmp/sidecar-fs-ready-\(UUID().uuidString).sock"
         let server = makeServer(
             socketPath: socketPath,
@@ -242,7 +243,7 @@ struct SidecarControlServerTests {
         defer {
             server.stop()
             for fd in pending.withLock({ $0 }) { closeIfValid(fd) }
-            closeIfValid(stalled.peer)
+            for pair in stalled { closeIfValid(pair.peer) }
             closeIfValid(ready.peer)
         }
         try server._testSetVMLifecycleRunning()
@@ -255,8 +256,8 @@ struct SidecarControlServerTests {
             txID: "inline", op: .writeFile, path: "/tmp/meta.json", inlineData: Data("{}".utf8), autoCommit: true
         )
         try writeRequest(.init(method: .fsBegin, port: 27_000, fsBegin: payload), to: client)
-        let frame = try MacOSSidecarSocketIO.readJSONFrame(SidecarGuestAgentFrame.self, fd: ready.peer, timeoutMilliseconds: 6_000)
-        try expectEOF(fd: stalled.peer)
+        let frame = try MacOSSidecarSocketIO.readJSONFrame(SidecarGuestAgentFrame.self, fd: ready.peer, timeoutMilliseconds: 13_000)
+        for pair in stalled { try expectEOF(fd: pair.peer) }
         #expect(frame.type == .fsBegin)
         try MacOSSidecarSocketIO.writeJSONFrame(SidecarGuestAgentFrame.ack(id: payload.txID), fd: ready.peer)
         #expect(try responseFrame(fd: client).ok)
@@ -3051,7 +3052,7 @@ private func makeServer(
     processReconnectDelayMicroseconds: useconds_t = 100_000,
     maximumBufferedEventCount: Int = 256,
     controlWriteTimeoutMilliseconds: Int32 = 1_000,
-    filesystemRequestTimeoutSeconds: TimeInterval = 8
+    filesystemRequestTimeoutSeconds: TimeInterval? = nil
 ) -> SidecarControlServer {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("RuntimeMacOSSidecarTests-\(UUID().uuidString)")
     let service = MacOSSidecarService(rootURL: root, log: Logger(label: "RuntimeMacOSSidecarTests"))

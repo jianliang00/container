@@ -391,8 +391,8 @@ struct MacOSSandboxServiceWaiterTests {
         #expect(sawSignal)
     }
 
-    @Test
-    func externalProcessStartDoesNotRetryNonTransientSidecarFailure() async throws {
+    @Test(arguments: ["invalidArgument", "timeout"])
+    func failedExternalStartClosesPipesWithoutReplay(code: String) async throws {
         let tempRoot = makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
@@ -405,8 +405,10 @@ struct MacOSSandboxServiceWaiterTests {
             socketPath: socketPath,
             processStartFailures: [
                 processID: .init(
-                    code: "invalidArgument",
-                    message: """
+                    code: code,
+                    message: code == "timeout"
+                        ? "start acknowledgement timed out"
+                        : """
                         guest-agent failed to start process \(processID): \
                         failed to start process: NSPOSIXErrorDomain Code=2 \
                         "The operation couldn’t be completed. No such file or directory"
@@ -418,18 +420,35 @@ struct MacOSSandboxServiceWaiterTests {
         server.start()
 
         await service.testingInstallSidecarClient(socketPath: socketPath)
+        let output = Pipe()
         try await service.testingCreateProcess(
             processID,
-            config: makeProcessConfiguration(executable: "/path/does/not/exist")
+            config: makeProcessConfiguration(executable: "/path/does/not/exist"),
+            stdio: [nil, output.fileHandleForWriting, nil]
         )
 
+        let waitTask = Task { try await service.testingWaitForProcess(processID) }
+        try await waitUntilWaiterRegistered(service: service, id: processID)
         do {
             try await service.testingStartProcess(processID)
             Issue.record("expected startProcess to fail")
         } catch let error as ContainerizationError {
-            #expect(error.code == .invalidArgument)
-            #expect(error.message.contains("No such file or directory"))
+            if code == "timeout" {
+                #expect(error.code == .timeout)
+            } else {
+                #expect(error.code == .invalidArgument)
+                #expect(error.message.contains("No such file or directory"))
+            }
         }
+
+        #expect(await !service.testingExternalProcessExists(processID))
+        #expect(await service.testingWaiterCount(for: processID) == 0)
+        var descriptor = pollfd(fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        #expect(poll(&descriptor, 1, 1000) == 1)
+        #expect(descriptor.revents & Int16(POLLHUP) != 0)
+        await service.testingCloseAllSessions()
+        let status = try await waitTask.value
+        #expect(status.exitCode == 255)
 
         server.stop()
         try server.waitForCompletion()

@@ -1847,17 +1847,30 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
 
     private func waitForStoppedSandbox(
         metadata: CRIShimSandboxMetadata,
-        stopOptions: ContainerStopOptions
-    ) async -> Bool {
+        stopOptions: ContainerStopOptions,
+        stopError: any Error
+    ) async throws -> Bool {
+        var retryStop = sandboxStartPreventedStop(stopError)
         let confirmationSeconds = max(30, Int(stopOptions.timeoutInSeconds) + 5)
         let attempts = confirmationSeconds * 10
         var consecutiveMissingObservations = 0
         for attempt in 0..<attempts {
+            try Task.checkCancellation()
             do {
                 let snapshot = try await runtimeManager.inspectSandbox(id: metadata.runtimeSandboxID)
                 consecutiveMissingObservations = 0
                 if snapshot.status == .stopped {
                     return true
+                }
+                // A concurrent start can reject stop before shutdown begins.
+                // Retry only that refusal, within the existing confirmation window.
+                if retryStop, snapshot.status != .stopping, attempt % 5 == 1 {
+                    do {
+                        try await runtimeManager.stopSandbox(id: metadata.runtimeSandboxID, options: stopOptions)
+                        return true
+                    } catch {
+                        retryStop = sandboxStartPreventedStop(error)
+                    }
                 }
             } catch {
                 if sandboxRuntimeIsNotFound(error, metadata: metadata) {
@@ -1870,7 +1883,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                 }
             }
             if attempt < attempts - 1 {
-                try? await Task.sleep(for: .milliseconds(100))
+                try await Task.sleep(for: .milliseconds(100))
             }
         }
         return false
@@ -2068,9 +2081,10 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                 )
                 sandboxStopped = true
             } catch {
-                let isStopped = await waitForStoppedSandbox(
+                let isStopped = try await waitForStoppedSandbox(
                     metadata: metadata,
-                    stopOptions: criShimPodSandboxStopOptions
+                    stopOptions: criShimPodSandboxStopOptions,
+                    stopError: error
                 )
                 // Keep the network attached while the VM may still be running.
                 guard isStopped else { throw error }
@@ -2255,6 +2269,14 @@ private func hasCompleteRuntimeExit(_ snapshot: WorkloadSnapshot) -> Bool {
     snapshot.status == .stopped
         && snapshot.exitCode != nil
         && (snapshot.exitedAt?.timeIntervalSince1970 ?? 0) > 0
+}
+
+private func sandboxStartPreventedStop(_ error: any Error) -> Bool {
+    guard let error = error as? ContainerizationError else { return false }
+    if error.code == .internalError, let cause = error.cause {
+        return sandboxStartPreventedStop(cause)
+    }
+    return error.code == .invalidState && error.message == "sandbox start is in progress; retry stop after it completes"
 }
 
 private func isNotFound(_ error: any Error) -> Bool {

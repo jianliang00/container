@@ -71,6 +71,32 @@ struct ExecSyncTests {
     }
 
     @Test
+    func failedStartReturnsWithoutWaitingForPipeReaders() async throws {
+        let start = ContinuousClock.now
+        do {
+            _ = try await ExecSyncRunner.run { stdio in
+                // Bound the test even if the runner regresses and waits before closing.
+                DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+                    try? stdio[1]?.close()
+                    try? stdio[2]?.close()
+                }
+                return ScriptedProcess(
+                    id: "failed-start",
+                    onStart: { throw POSIXError(.ECONNRESET) },
+                    onWait: {
+                        Issue.record("wait called after start failed")
+                        return 1
+                    }
+                )
+            }
+            Issue.record("expected start to fail")
+        } catch let error as POSIXError {
+            #expect(error.code == .ECONNRESET)
+        }
+        #expect(start.duration(to: .now) < .seconds(2))
+    }
+
+    @Test
     func timeoutKillsProcessWithSigkill() async throws {
         let state = HangingProcessState()
         let process = HangingProcess(id: "exec-sync-timeout", state: state)

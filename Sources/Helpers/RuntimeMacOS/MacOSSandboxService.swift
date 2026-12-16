@@ -1365,17 +1365,28 @@ extension MacOSSandboxService {
             return
         }
 
-        #if arch(arm64)
-        try await prepareGuestMountsIfNeeded(containerConfig: configuration)
-        guard sandboxState == .booted || sandboxState == .running else {
-            throw ContainerizationError(.invalidState, message: "sandbox stopped during guest mount preparation")
+        do {
+            #if arch(arm64)
+            try await prepareGuestMountsIfNeeded(containerConfig: configuration)
+            guard sandboxState == .booted || sandboxState == .running else {
+                throw ContainerizationError(.invalidState, message: "sandbox stopped during guest mount preparation")
+            }
+            try await prepareReadOnlyInjectionsIfNeeded()
+            try await startSessionViaSidecarProcessStream(&session, containerConfig: configuration)
+            writeContainerLog(Data(("startProcess using sidecar process stream path for \(processID)\n").utf8))
+            #else
+            throw ContainerizationError(.unsupported, message: "macOS runtime requires an arm64 host")
+            #endif
+        } catch {
+            // An unstarted exec will never reach wait(). Release its pipe writers
+            // here so the client can observe EOF even when the guest ACK was lost.
+            if sessions[processID]?.started == false {
+                resumeWaiters(for: processID, fallbackStatus: ExitStatus(exitCode: 255, exitedAt: Date()), reason: "exec_start_failed")
+                externalProcessIDs.remove(processID)
+                cleanupTemporarySession(processID: processID)
+            }
+            throw error
         }
-        try await prepareReadOnlyInjectionsIfNeeded()
-        try await startSessionViaSidecarProcessStream(&session, containerConfig: configuration)
-        writeContainerLog(Data(("startProcess using sidecar process stream path for \(processID)\n").utf8))
-        #else
-        throw ContainerizationError(.unsupported, message: "macOS runtime requires an arm64 host")
-        #endif
 
         let startedAt = session.startedAt ?? Date()
         if var current = sessions[processID] {

@@ -815,6 +815,7 @@ extension MacOSSandboxService {
         var lastError: Error?
         let maxAttempts = 240
         for attempt in 1...maxAttempts {
+            try Task.checkCancellation()
             do {
                 if shouldLogSidecarConnectAttempt(attempt, maxAttempts: maxAttempts) {
                     writeContainerLog(
@@ -841,16 +842,19 @@ extension MacOSSandboxService {
                         )
                     )
                 }
-                guard shouldRetrySidecarProcessStart(error), attempt < maxAttempts else {
+                guard attempt < maxAttempts, Self.shouldRetrySidecarProcessStart(error, durableExecutionID: request.durableExecutionID) else {
                     throw error
                 }
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                try await Task.sleep(for: .milliseconds(500))
             }
         }
         throw lastError ?? ContainerizationError(.timeout, message: "timed out waiting for sidecar process.start on port \(port)")
     }
 
-    private func shouldRetrySidecarProcessStart(_ error: Error) -> Bool {
+    static func shouldRetrySidecarProcessStart(_ error: Error, durableExecutionID: String?) -> Bool {
+        // The sidecar retries the handshake before dispatch. Once a start may have
+        // reached the guest, only a durable identity permits replay.
+        guard durableExecutionID != nil else { return false }
         if let containerError = error as? ContainerizationError {
             switch containerError.code {
             case .timeout, .interrupted, .invalidState:

@@ -6014,8 +6014,8 @@ struct CRIShimRuntimeServerTests {
         }
     }
 
-    @Test
-    func stopPodSandboxPersistsRuntimeExit137AndTimestamp() async throws {
+    @Test(arguments: [false, true])
+    func stopPodSandboxPersistsRuntimeExit137AndTimestamp(startInProgress: Bool) async throws {
         let stateDirectory = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: stateDirectory) }
         let metadataStore = try makeRunningLifecycleMetadataStore(at: stateDirectory)
@@ -6030,6 +6030,7 @@ struct CRIShimRuntimeServerTests {
             ],
             workloadSnapshots: ["container-1": runningWorkload]
         )
+        runtimeManager.rejectFirstStopDuringStart = startInProgress
         runtimeManager.stopSandboxWorkloadExitCode = 137
         runtimeManager.stopSandboxWorkloadExitedAt = Date(timeIntervalSince1970: 1_780_000_789)
 
@@ -6041,6 +6042,7 @@ struct CRIShimRuntimeServerTests {
             _ = try await client.stopPodSandbox(
                 Runtime_V1_StopPodSandboxRequest.with { $0.podSandboxID = "sandbox-1" }
             )
+            #expect(runtimeManager.stopSandboxCalls.count == (startInProgress ? 2 : 1))
             let response = try await client.podSandboxStatus(
                 Runtime_V1_PodSandboxStatusRequest.with { $0.podSandboxID = "sandbox-1" }
             )
@@ -7085,6 +7087,7 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
     private(set) var execSyncCalls: [RecordingExecSyncCall] = []
     private(set) var streamExecCalls: [RecordingStreamExecCall] = []
     var stopSandboxChangesState = true
+    var rejectFirstStopDuringStart = false
     var stopSandboxError: (any Error)?
     var removeSandboxError: (any Error)?
     var stopSandboxWorkloadExitCode: Int32?
@@ -7229,6 +7232,13 @@ private final class RecordingRuntimeManager: CRIShimRuntimeManaging, @unchecked 
         id: String,
         options: ContainerStopOptions
     ) async throws {
+        if rejectFirstStopDuringStart, stopSandboxCalls.isEmpty {
+            stopSandboxCalls.append((id: id, options: options))
+            throw ContainerizationError(
+                .internalError, message: "failed to stop container",
+                cause: ContainerizationError(.invalidState, message: "sandbox start is in progress; retry stop after it completes")
+            )
+        }
         if stopSandboxChangesState, var snapshot = sandboxSnapshots[id] {
             snapshot.status = .stopped
             sandboxSnapshots[id] = snapshot

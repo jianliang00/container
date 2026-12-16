@@ -887,6 +887,18 @@ struct MacOSSidecarClientTests {
     }
 
     @Test
+    func ambiguousStartFailureOnlyRetriesWithDurableIdentity() {
+        for error: any Error in [
+            ContainerizationError(.timeout, message: "start ack timed out"),
+            ContainerizationError(.internalError, message: "unexpected EOF"),
+            POSIXError(.ECONNRESET),
+        ] {
+            #expect(!MacOSSandboxService.shouldRetrySidecarProcessStart(error, durableExecutionID: nil))
+            #expect(MacOSSandboxService.shouldRetrySidecarProcessStart(error, durableExecutionID: "durable"))
+        }
+    }
+
+    @Test
     func durableProcessStartTimeoutReconnectsAndInspectsBeforeRetryingStart() throws {
         let socketPath = try makeTemporarySocketPath()
         let server = try FakeConcurrentUnixSidecarTestServer(socketPath: socketPath)

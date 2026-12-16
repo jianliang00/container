@@ -87,6 +87,7 @@ extension CRIShimConfig {
             validateRuntimeHandlerOverride(handler, name: "runtimeHandlers.\(handlerName)", issues: &issues)
         }
 
+        issues.append(contentsOf: compatNetworkValidationIssues)
         if let networkPolicy {
             if networkPolicy.enabled == nil {
                 issues.append("networkPolicy.enabled is required")

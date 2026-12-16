@@ -80,6 +80,7 @@ enum MacOSGuestAgentCapabilities {
         MacOSGuestProcessProtocol.durableProcessV4,
         "projectedVolumeV1",
         MacOSGuestFileSystemSyncRequest.capability,
+        MacOSGuestNATRecovery.capability,
     ]
 
     static func encodedJSON() throws -> Data {

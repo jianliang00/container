@@ -479,6 +479,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                 vmnetRecoveryBootSessionID: vmnetRecoveryController.bootSessionID,
                 machineStateConfig: config.machineState
             )
+            if sandboxConfiguration.macosGuest?.networkBackend == .virtualizationNAT {
+                sandboxConfiguration.macosGuest?.natRecovery = config.natRecovery
+            }
             if let barrier = leaseAcquisition?.lease.sidecarLifecycleBarrier {
                 guard sandboxConfiguration.macosGuest?.machineState != nil else {
                     throw CRIShimError.internalError("machine-state lifecycle barrier has no runtime configuration")

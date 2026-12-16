@@ -50,7 +50,7 @@ public struct CRIShimRunner<Factory: CRIShimServerFactory>: Sendable {
         let processLock = try CRIShimProcessLock.acquire(stateDirectory: config.normalizedStateDirectory)
         defer { withExtendedLifetime(processLock) {} }
         let server = try serverFactory.makeServer(config: config)
-        try await server.run()
+        try await TunnelNAT.supervise(config: config, server: server)
     }
 }
 

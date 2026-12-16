@@ -83,6 +83,8 @@ public struct CRIShimConfig: Codable, Equatable, Sendable {
     public var networkPolicy: NetworkPolicyConfig?
     public var kubeProxy: KubeProxyConfig?
     public var podNetwork: PodNetworkConfig?
+    public var natRecovery: ContainerConfiguration.MacOSGuestOptions.NATRecovery?
+    public var tunnelNAT: [TunnelNATRule]?
     public var machineState: MachineStateConfig?
 
     public init(
@@ -95,6 +97,8 @@ public struct CRIShimConfig: Codable, Equatable, Sendable {
         networkPolicy: NetworkPolicyConfig? = nil,
         kubeProxy: KubeProxyConfig? = nil,
         podNetwork: PodNetworkConfig? = nil,
+        natRecovery: ContainerConfiguration.MacOSGuestOptions.NATRecovery? = nil,
+        tunnelNAT: [TunnelNATRule]? = nil,
         machineState: MachineStateConfig? = nil
     ) {
         self.runtimeEndpoint = runtimeEndpoint
@@ -106,6 +110,8 @@ public struct CRIShimConfig: Codable, Equatable, Sendable {
         self.networkPolicy = networkPolicy
         self.kubeProxy = kubeProxy
         self.podNetwork = podNetwork
+        self.natRecovery = natRecovery
+        self.tunnelNAT = tunnelNAT
         self.machineState = machineState
     }
 
@@ -119,6 +125,8 @@ public struct CRIShimConfig: Codable, Equatable, Sendable {
         case networkPolicy
         case kubeProxy
         case podNetwork
+        case natRecovery
+        case tunnelNAT
         case machineState
     }
 
@@ -133,6 +141,8 @@ public struct CRIShimConfig: Codable, Equatable, Sendable {
         networkPolicy = try container.decodeIfPresent(NetworkPolicyConfig.self, forKey: .networkPolicy)
         kubeProxy = try container.decodeIfPresent(KubeProxyConfig.self, forKey: .kubeProxy)
         podNetwork = try container.decodeIfPresent(PodNetworkConfig.self, forKey: .podNetwork)
+        natRecovery = try container.decodeIfPresent(ContainerConfiguration.MacOSGuestOptions.NATRecovery.self, forKey: .natRecovery)
+        tunnelNAT = try container.decodeIfPresent([TunnelNATRule].self, forKey: .tunnelNAT)
         machineState = try container.decodeIfPresent(MachineStateConfig.self, forKey: .machineState)
     }
 
@@ -147,6 +157,8 @@ public struct CRIShimConfig: Codable, Equatable, Sendable {
         try container.encodeIfPresent(networkPolicy, forKey: .networkPolicy)
         try container.encodeIfPresent(kubeProxy, forKey: .kubeProxy)
         try container.encodeIfPresent(podNetwork, forKey: .podNetwork)
+        try container.encodeIfPresent(natRecovery, forKey: .natRecovery)
+        try container.encodeIfPresent(tunnelNAT, forKey: .tunnelNAT)
         try container.encodeIfPresent(machineState, forKey: .machineState)
     }
 

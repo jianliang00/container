@@ -217,6 +217,24 @@ struct MacOSGuestNetworkBootstrapTests {
     }
 
     @Test
+    func natRecoveryUsesPreparedMACOnlyWithAgentSupport() throws {
+        var config = makeConfiguration(backend: .virtualizationNAT)
+        let mac = "02:42:ac:11:00:02"
+        #expect(try MacOSGuestNetworkBootstrap.makeRequest(containerConfig: config, lease: nil, natMACAddress: mac) == nil)
+        config.macosGuest?.natRecovery = .init(legacyStaticIPv4Addresses: ["10.1.2.3"], dnsServers: ["fd00::53"])
+        #expect(throws: (any Error).self) {
+            try MacOSGuestNetworkBootstrap.makeRequest(containerConfig: config, lease: nil, natMACAddress: mac)
+        }
+        let decoded = try JSONDecoder().decode(ContainerConfiguration.self, from: JSONEncoder().encode(config))
+        let request = try #require(
+            try MacOSGuestNetworkBootstrap.makeRequest(
+                containerConfig: decoded, lease: nil, natMACAddress: mac, capabilities: [MacOSGuestNATRecovery.capability]))
+        #expect(request.interfaces.isEmpty)
+        #expect(request.natRecovery == .init(macAddress: mac, legacyStaticIPv4Addresses: ["10.1.2.3"], dnsServers: ["fd00::53"]))
+        #expect(try JSONDecoder().decode(MacOSGuestNetworkConfigurationRequest.self, from: JSONEncoder().encode(request)) == request)
+    }
+
+    @Test
     func virtualizationNATSkipsGuestNetworkBootstrap() throws {
         let config = makeConfiguration(backend: .virtualizationNAT)
         let lease = try makeLease(backend: .vmnetShared, hostname: "guest-1")

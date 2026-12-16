@@ -51,6 +51,20 @@ struct GuestNetworkConfigurator {
     }
 
     func apply(_ request: MacOSGuestNetworkConfigurationRequest) throws -> MacOSGuestNetworkConfigurationResult {
+        if let recovery = request.natRecovery {
+            guard request.interfaces.isEmpty, request.dns == nil else {
+                throw Self.makeError("NAT recovery and static guest settings are mutually exclusive")
+            }
+            let devices = try Self.parseInterfaceNamesByMAC(from: runCommand("/sbin/ifconfig", ["-a"]).stdout)
+            guard let name = devices[Self.normalizeMACAddress(recovery.macAddress)] else {
+                throw Self.makeError("NAT interface not found for MAC \(recovery.macAddress)")
+            }
+            let resetDNS = try GuestSystemNetworkConfigurator.restoreNAT(recovery, interfaceName: name)
+            if resetDNS {
+                _ = try configureDNSProxy(.init(nameservers: [], domain: nil, searchDomains: [], options: []))
+            }
+            return .init(interfaces: [], dnsApplied: resetDNS)
+        }
         guard !request.interfaces.isEmpty else {
             return .init(interfaces: [], dnsApplied: false, effectiveDNS: nil)
         }

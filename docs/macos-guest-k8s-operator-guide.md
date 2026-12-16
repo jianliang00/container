@@ -298,6 +298,92 @@ For validation Pods that only check image pull, VM start, logs, and exec, set
 needs Kubernetes API credentials or when the validation explicitly covers the
 projected ServiceAccount token volume.
 
+### Cold boot after moving a Full disk to Compat
+
+Use a sidecar and guest agent that negotiate `natRecoveryV1`. Full mode records
+the network settings it owns in the same preferences transaction that writes
+them. On a Compat cold boot the agent matches the virtual NIC by MAC and the
+network service by service ID. If the saved static IPv4 settings still match,
+it switches to DHCP, restores automatic IPv6 and clears managed DNS. It keeps
+independently edited IPv6 and DNS settings. A failed DHCP check rolls back the
+preferences. Memory-state restores retain their existing compatibility checks.
+
+For older disks, an administrator can add `natRecovery` to the node's CRI shim
+JSON. Each listed address authorizes migration of an unmarked static service
+with that exact address, including its IPv6 and DNS configuration. Scope this
+list to the migration window and remove it afterwards. The optional nameservers
+apply when resetting DNS. Omit them to accept the DHCP resolver.
+
+```json
+{
+  "natRecovery": {
+    "legacyStaticIPv4Addresses": ["10.42.12.7"],
+    "dnsServers": ["fd00::53"]
+  }
+}
+```
+
+An explicit recovery policy requires an updated agent inside the disk. Without
+that policy, older agents retain their existing boot behavior.
+
+### Optional tunnel egress on dedicated Compat nodes
+
+On a dedicated `virtualizationNAT` host, the root CRI shim can share the host's
+VPN identity with a VM. Each entry translates **all IPv4 traffic** from the
+selected VM NIC that the host routes through the selected tunnel, across all
+destinations, ports and protocols. The host keeps its existing routes. IPv6
+and traffic leaving through other interfaces are unaffected.
+
+This option defaults to off. Enable it only on a trusted, single-tenant host
+where the VM is authorized to use the full VPN exit. DHCP and ARP identify a
+NIC by MAC and cannot authenticate a tenant.
+
+Add `tunnelNAT` to the node's CRI shim JSON. Copy up to 64 locally administered
+guest MAC addresses from the sidecar network preparation log. Omit `tunnel`
+or set it to `"auto"` to follow the host VPN across reconnects.
+
+```json
+{
+  "tunnelNAT": [
+    {"guestMAC": "02:00:01:02:03:04"}
+  ]
+}
+```
+
+Automatic selection requires a single active point-to-point `utun` with
+usable IPv4 addressing and an unscoped route beyond its own address. Split
+VPNs can leave the default route on the physical network. A `/32` interface
+also requires a macOS IPv4 service with the same name and address to exclude
+unregistered overlay tunnels. When selection is ambiguous or unavailable,
+the shim withdraws automatic rules until it can select a tunnel again.
+
+Use automatic selection only if every eligible tunnel on this host is trusted.
+It identifies a network interface and cannot verify the VPN provider.
+An explicit `"tunnel": "utun4"` pins the rule to that interface name, even
+if macOS later reuses it. Remove the pin to enable discovery.
+The shim rejects entries with extra fields, including `destination` or `port`.
+Leave `tunnelNAT` unset if the VM requires destination restrictions.
+
+PF must already be active with the standard `com.apple/*` NAT anchor. The shim
+refreshes automatic rules on macOS interface and service changes and again
+one second later to catch delayed routes. It also rechecks routes, unexpired
+DHCP leases and matching bridge neighbours every ten seconds. Update the
+configuration if the guest MAC changes.
+
+After reconnecting the VPN, compare `route -n get <destination>` with
+`pfctl -a com.apple/container-compat-tunnel -s nat`. Check that the old
+interface and unlisted VMs have no automatic rules. Open new connections
+from the guest to two VPN destinations on different ports. If the VPN address
+changes, reconnect existing sessions. A UDP client that reuses the same
+source port and destination can retain the previous translation until the
+PF state expires. Opening a new local port creates a fresh mapping.
+
+Remove the setting and restart the shim during maintenance to withdraw the
+rules. Keep its state directory until cleanup completes. If the shim exits
+abruptly, the next start reconciles its anchor. To withdraw new connections
+while the shim is stopped, use `pfctl -a com.apple/container-compat-tunnel -F nat`.
+Existing PF connection states can outlive rule removal.
+
 ## API-Backed Pod
 
 ```yaml

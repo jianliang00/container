@@ -671,6 +671,7 @@ actor MacOSSidecarService {
                 ])
             let agentPort = config.macosGuest?.agentPort ?? 27000
             try await startVirtualMachine(vm)
+            var bootCapabilities: Set<String> = []
             for stage in MacOSGuestColdBootStage.orderedStages {
                 let stageStart = DispatchTime.now().uptimeNanoseconds
                 log.info("bootstrap stage started", metadata: ["stage": "\(stage)"])
@@ -679,7 +680,7 @@ actor MacOSSidecarService {
                     case .socketDeviceAvailable:
                         try await validateSocketDeviceAvailable(on: vm)
                     case .guestAgentReady:
-                        try await initializeGuest(
+                        bootCapabilities = try await initializeGuest(
                             port: agentPort,
                             namingSandboxID: guiEnabled ? config.id : nil,
                             restorePreparedNetwork: config.macosGuest?.networkBackend != .vmnetShared
@@ -689,7 +690,7 @@ actor MacOSSidecarService {
                     case .guestClockSynchronized:
                         try await synchronizeGuestClock(agentPort: agentPort)
                     case .guestNetworkingConfigured:
-                        try await configureGuestNetworkingIfNeeded(containerConfig: config, agentPort: agentPort)
+                        try await configureGuestNetworkingIfNeeded(containerConfig: config, agentPort: agentPort, capabilities: bootCapabilities)
                     case .networkAttachmentsValidated:
                         try await validateNetworkAttachments()
                     }
@@ -1358,7 +1359,8 @@ actor MacOSSidecarService {
         return duplicated
     }
 
-    private func waitForGuestAgentReadyWithTimeout(fd: Int32, timeoutSeconds: TimeInterval) throws {
+    @discardableResult
+    private func waitForGuestAgentReadyWithTimeout(fd: Int32, timeoutSeconds: TimeInterval) throws -> Set<String> {
         let deadline = sidecarReadDeadline(timeoutSeconds: timeoutSeconds)
         do {
             while true {
@@ -1369,7 +1371,7 @@ actor MacOSSidecarService {
                 )
                 switch frame.type {
                 case .ready:
-                    return
+                    return Set(frame.capabilities ?? [])
                 case .error:
                     throw ContainerizationError(.internalError, message: "guest-agent error before ready: \(frame.message ?? "unknown error")")
                 case .exit:
@@ -1386,8 +1388,9 @@ actor MacOSSidecarService {
         }
     }
 
-    private func initializeGuest(port: UInt32, namingSandboxID: String?, restorePreparedNetwork: Bool) async throws {
-        let fd = try await connectToReadyGuestAgentDuringBootstrap(port: port)
+    private func initializeGuest(port: UInt32, namingSandboxID: String?, restorePreparedNetwork: Bool) async throws -> Set<String> {
+        let connection = try await connectToReadyGuestAgentDuringBootstrap(port: port)
+        let fd = connection.fd
         defer {
             _ = Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
@@ -1395,9 +1398,10 @@ actor MacOSSidecarService {
         if let namingSandboxID {
             try setGuestLocalHostName(sandboxID: namingSandboxID, restorePreparedNetwork: restorePreparedNetwork, fd: fd)
         }
+        return connection.capabilities
     }
 
-    private func connectToReadyGuestAgentDuringBootstrap(port: UInt32) async throws -> Int32 {
+    private func connectToReadyGuestAgentDuringBootstrap(port: UInt32) async throws -> GuestAgentHandshake.Connection {
         try await GuestAgentBootstrapRetrier.run(
             maxAttempts: Self.bootstrapGuestAgentMaxAttempts,
             retryDelayNanoseconds: Self.bootstrapGuestAgentRetryDelayNanoseconds
@@ -1415,7 +1419,7 @@ actor MacOSSidecarService {
 
             let fd = try await connectVsock(port: port)
             do {
-                try await self.waitForGuestAgentReadyWithTimeout(
+                let capabilities = try await self.waitForGuestAgentReadyWithTimeout(
                     fd: fd,
                     timeoutSeconds: Self.bootstrapGuestAgentReadyTimeoutSeconds
                 )
@@ -1429,7 +1433,7 @@ actor MacOSSidecarService {
                         ]
                     )
                 }
-                return fd
+                return GuestAgentHandshake.Connection(fd: fd, capabilities: capabilities)
             } catch {
                 _ = Darwin.shutdown(fd, SHUT_RDWR)
                 Darwin.close(fd)
@@ -1520,19 +1524,23 @@ actor MacOSSidecarService {
 
     private func configureGuestNetworkingIfNeeded(
         containerConfig: ContainerConfiguration,
-        agentPort: UInt32
+        agentPort: UInt32,
+        capabilities: Set<String>
     ) async throws {
+        let device = preparedConfiguration?.configuration.networkDevices.first as? VZVirtioNetworkDeviceConfiguration
         guard
             let request = try MacOSGuestNetworkBootstrap.makeRequest(
                 containerConfig: containerConfig,
-                lease: networkLease
+                lease: networkLease,
+                natMACAddress: device?.macAddress.description,
+                capabilities: capabilities
             )
         else {
             return
         }
 
         try await MacOSGuestNetworkReadiness.wait(
-            expectedMACAddresses: request.interfaces.map(\.macAddress),
+            expectedMACAddresses: request.natRecovery.map { [$0.macAddress] } ?? request.interfaces.map(\.macAddress),
             observe: { [self] timeout in
                 try await validateNetworkAttachments()
                 return try await guestNetworkInventory(agentPort: agentPort, timeoutSeconds: timeout)
@@ -1551,10 +1559,13 @@ actor MacOSSidecarService {
             Darwin.close(fd)
         }
 
-        try waitForGuestAgentReadyWithTimeout(
+        let ready = try waitForGuestAgentReadyWithTimeout(
             fd: fd,
             timeoutSeconds: Self.bootstrapGuestAgentReadyTimeoutSeconds
         )
+        if request.natRecovery != nil && !ready.contains(MacOSGuestNATRecovery.capability) {
+            throw ContainerizationError(.unsupported, message: "guest agent lost NAT recovery support during boot")
+        }
         try MacOSSidecarSocketIO.writeJSONFrame(SidecarGuestAgentFrame.networkConfigure(request), fd: fd)
 
         while true {

@@ -18,36 +18,38 @@ import Darwin
 import Foundation
 import Logging
 import Network
+import SystemConfiguration
 
 /// A host administrator authorizes a VM NIC to share all IPv4 egress
-/// routed through one specific VPN interface.
+/// routed through the automatically selected or explicitly pinned tunnel.
 public struct TunnelNATRule: Codable, Equatable, Sendable {
     public let guestMAC: String
     public let tunnel: String
 
-    public init(guestMAC: String, tunnel: String) {
+    public init(guestMAC: String, tunnel: String = "auto") {
         self.guestMAC = guestMAC
         self.tunnel = tunnel
     }
 
     public init(from decoder: Decoder) throws {
         // Ignoring an old destination or port here would silently expand access.
-        guard let fields = try? [String: String](from: decoder), fields.count == 2,
-            let guestMAC = fields["guestMAC"], let tunnel = fields["tunnel"]
+        guard let fields = try? [String: String](from: decoder),
+            let guestMAC = fields["guestMAC"], fields.keys.allSatisfy({ $0 == "guestMAC" || $0 == "tunnel" })
         else {
             throw DecodingError.dataCorrupted(
                 .init(
                     codingPath: decoder.codingPath,
-                    debugDescription: "tunnelNAT accepts only guestMAC and tunnel. Each entry authorizes all IPv4 traffic routed through that tunnel."
+                    debugDescription: "tunnelNAT accepts only guestMAC and an optional tunnel. Each entry authorizes all IPv4 traffic routed through that tunnel."
                 ))
         }
-        self.init(guestMAC: guestMAC, tunnel: tunnel)
+        self.init(guestMAC: guestMAC, tunnel: fields["tunnel"] ?? "auto")
     }
+
+    var automatic: Bool { tunnel == "auto" }
 
     var valid: Bool {
         guard let first = TunnelNAT.mac(guestMAC)?.first, first & 3 == 2 else { return false }
-        return tunnel.hasPrefix("utun") && (5...9).contains(tunnel.utf8.count)
-            && tunnel.utf8.dropFirst(4).allSatisfy { (48...57).contains($0) }
+        return automatic || TunnelDiscovery.isTunnel(tunnel)
     }
 }
 
@@ -67,7 +69,7 @@ extension CRIShimConfig {
                 issues.append("tunnelNAT requires a dedicated virtualizationNAT node")
             }
             if tunnelNAT.count > 64 || !tunnelNAT.allSatisfy(\.valid) {
-                issues.append("tunnelNAT requires at most 64 guest MAC and utun interface pairs")
+                issues.append("tunnelNAT requires at most 64 guest MAC entries with auto or an exact utun interface")
             }
         }
         return issues
@@ -120,12 +122,14 @@ enum TunnelNAT {
         return bytes[0] == 10 || (bytes[0] == 172 && (16...31).contains(bytes[1])) || (bytes[0] == 192 && bytes[1] == 168)
     }
 
-    static func render(_ rules: [TunnelNATRule], leases: String, neighbours: String, now: TimeInterval) -> [String] {
+    static func render(_ rules: [TunnelNATRule], leases: String, neighbours: String, now: TimeInterval, automatic: String? = nil) -> [String] {
         let addresses = bindings(leases: leases, neighbours: neighbours, now: now)
         var lines: Set<String> = []
-        for rule in rules where rule.valid {
-            guard let nic = mac(rule.guestMAC), let address = addresses[nic] else { continue }
-            lines.insert("nat on \(rule.tunnel) inet from \(address) to any -> (\(rule.tunnel):0)")
+        for rule in rules {
+            guard let nic = mac(rule.guestMAC), let address = addresses[nic],
+                rule.valid, let tunnel = rule.automatic ? automatic : rule.tunnel, TunnelDiscovery.isTunnel(tunnel)
+            else { continue }
+            lines.insert("nat on \(tunnel) inet from \(address) to any -> (\(tunnel):0)")
         }
         return lines.sorted()
     }
@@ -149,9 +153,13 @@ enum TunnelNAT {
         }
     }
 
-    static func reconcile(_ rules: [TunnelNATRule], now: TimeInterval, leases: () throws -> String, run: Run) throws {
+    static func reconcile(
+        _ rules: [TunnelNATRule], now: TimeInterval, leases: () throws -> String, run: @escaping Run,
+        discover: (Run) throws -> String? = TunnelDiscovery.current
+    ) throws {
         do {
-            let desired = try render(rules, leases: leases(), neighbours: run("/usr/sbin/arp", ["-an"], nil), now: now)
+            let automatic = rules.contains(where: \.automatic) ? try discover(run) : nil
+            let desired = try render(rules, leases: leases(), neighbours: run("/usr/sbin/arp", ["-an"], nil), now: now, automatic: automatic)
             try replace(desired, run: run)
         } catch {
             try replace([], run: run)
@@ -235,13 +243,34 @@ enum TunnelNAT {
         // Join the worker before cleanup so it cannot re-install rules on exit.
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask(priority: .utility) {
-                while !Task.isCancelled {
+                let (changes, trigger) = AsyncStream<TunnelDiscovery.Refresh>.makeStream(bufferingPolicy: .bufferingNewest(1))
+                let automatic = rules.contains(where: \.automatic)
+                let monitor = automatic ? TunnelDiscovery.watch(trigger) : nil
+                if automatic && monitor == nil {
+                    log.warning("tunnelNAT notifications unavailable, using periodic refresh")
+                }
+                let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+                let interval = DispatchTimeInterval.seconds(10)
+                timer.schedule(deadline: .now(), repeating: interval)
+                timer.setEventHandler { trigger.yield(.timer) }
+                timer.activate()
+                defer {
+                    timer.cancel()
+                    if let monitor { SCDynamicStoreSetDispatchQueue(monitor, nil) }
+                    trigger.finish()
+                }
+                for await event in changes {
+                    if Task.isCancelled { break }
+                    // Withdraw stale rules now, then check again after the VPN client
+                    // has had a chance to install routes without a second notification.
+                    if event == .networkChange {
+                        timer.schedule(deadline: .now() + .seconds(1), repeating: interval)
+                    }
                     do {
                         try reconcile(rules, now: Date().timeIntervalSince1970, leases: leases, run: run)
                     } catch {
                         log.error("failed to refresh tunnel NAT", metadata: ["error": "\(error)"])
                     }
-                    try? await Task.sleep(for: .seconds(10))
                 }
             }
             defer { group.cancelAll() }

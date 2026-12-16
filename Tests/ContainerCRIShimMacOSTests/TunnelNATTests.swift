@@ -34,7 +34,7 @@ struct TunnelNATTests {
     private let line = "nat on utun4 inet from 192.168.65.2 to any -> (utun4:0)"
 
     @Test
-    func configIsOptInAndRequiresSpecificGuestAndTunnel() throws {
+    func configIsOptInAndRequiresSpecificGuest() throws {
         var config = CRIShimConfig(defaults: .init(networkBackend: "virtualizationNAT"))
         #expect(config.tunnelNAT == nil)
         config.tunnelNAT = [rule]
@@ -57,6 +57,79 @@ struct TunnelNATTests {
             #expect(!invalid.valid)
             #expect(TunnelNAT.render([invalid], leases: lease, neighbours: arp, now: 1).isEmpty)
         }
+    }
+
+    @Test
+    func omittedTunnelSelectsAutomaticDiscoveryWithoutRelaxingDecoding() throws {
+        let decoder = JSONDecoder()
+        let mac = #""guestMAC":"02:00:01:02:03:04""#
+        let automatic = TunnelNATRule(guestMAC: rule.guestMAC)
+        for fields in [mac, mac + #","tunnel":"auto""#] {
+            let value = try decoder.decode(TunnelNATRule.self, from: Data(#"{\#(fields)}"#.utf8))
+            #expect(value == automatic)
+            #expect(value.valid)
+        }
+        for extra in [#""tunnel":null"#, #""destination":"192.0.2.3""#, #""port":"443""#, #""tunel":"utun4""#] {
+            let json = Data(#"{\#(mac),\#(extra)}"#.utf8)
+            #expect(throws: DecodingError.self) { try decoder.decode(TunnelNATRule.self, from: json) }
+        }
+        #expect(TunnelNAT.render([automatic], leases: lease, neighbours: arp, now: 1, automatic: "en0").isEmpty)
+        #expect(TunnelNAT.render([rule], leases: lease, neighbours: arp, now: 1, automatic: "utun8") == [line])
+    }
+
+    @Test
+    func automaticDiscoveryRequiresUnambiguousRoutedTunnel() {
+        let vpn = TunnelDiscovery.Interface(name: "utun4", address: "10.27.40.8", hostMask: false)
+        let second = TunnelDiscovery.Interface(name: "utun5", address: "10.27.41.9", hostMask: false)
+        let overlay = TunnelDiscovery.Interface(name: "utun6", address: "10.42.0.1", hostMask: true)
+        let routing = """
+            Destination Gateway Flags Netif Expire
+            default 192.0.2.1 UGScg en0
+            10.27.40.8 10.27.40.8 UH utun4
+            10.42.1/24 utun6 US utun6
+            """
+        for ignored in ["default utun4 UGSI utun4", "10 utun4 UR utun4", "10 utun4 UB utun4", "10 utun4 S utun4", "224/4 utun4 U utun4", "10.27.40.8/32 utun4 UH utun4", ""] {
+            #expect(TunnelDiscovery.select([vpn, overlay], services: [:], routes: routing + "\n" + ignored) == nil)
+        }
+        let split = routing + "\n198.51.100.22 utun4 UHS utun4"
+        #expect(TunnelDiscovery.select([vpn, overlay], services: [:], routes: split) == "utun4")
+        #expect(TunnelDiscovery.select([vpn, vpn], services: [:], routes: "default 10.27.40.8 UGSc utun4") == "utun4")
+        #expect(TunnelDiscovery.select([vpn, second], services: [:], routes: split + "\n10 utun5 US utun5") == nil)
+        #expect(TunnelDiscovery.select([], services: [:], routes: split) == nil)
+    }
+
+    @Test
+    func hostMaskRequiresMatchingActiveService() {
+        let tunnel = TunnelDiscovery.Interface(name: "utun7", address: "10.27.40.8", hostMask: true)
+        let route = "10 utun7 US utun7"
+        let service = ["InterfaceName": "utun7", "Addresses": [tunnel.address]] as [String: Any]
+        #expect(TunnelDiscovery.select([tunnel], services: [:], routes: route) == nil)
+        #expect(TunnelDiscovery.select([tunnel], services: ["vpn": service], routes: route) == tunnel.name)
+        let reused = TunnelDiscovery.Interface(name: "utun7", address: "10.42.0.1", hostMask: true)
+        #expect(TunnelDiscovery.select([reused], services: ["vpn": service], routes: route) == nil)
+    }
+
+    @Test
+    func reconnectReplacesTheOldTunnelAndWithdrawsOnDiscoveryFailure() throws {
+        let rules = [TunnelNATRule(guestMAC: rule.guestMAC)]
+        let installed = OSAllocatedUnfairLock(initialState: "")
+        let neighbours = arp
+        let run: TunnelNAT.Run = { path, args, input in
+            if path == "/usr/sbin/arp" { return neighbours }
+            #expect(path == "/sbin/pfctl" && args.contains(TunnelNAT.anchor))
+            if args.contains("-s") { return installed.withLock { $0 } }
+            if let input, !args.contains("-n") { installed.withLock { $0 = input } }
+            return ""
+        }
+        for name: String? in ["utun4", nil, "utun5", "utun7"] {
+            try TunnelNAT.reconcile(rules, now: 5, leases: { lease }, run: run, discover: { _ in name })
+            let expected = name.map { line.replacingOccurrences(of: "utun4", with: $0) } ?? ""
+            #expect(installed.withLock { $0 } == expected + "\n")
+        }
+        #expect(throws: POSIXError.self) {
+            try TunnelNAT.reconcile(rules, now: 5, leases: { lease }, run: run, discover: { _ in throw POSIXError(.EIO) })
+        }
+        #expect(installed.withLock { $0 } == "\n")
     }
 
     @Test

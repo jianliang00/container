@@ -179,6 +179,12 @@ public struct ContainerConfiguration: Sendable, Codable {
     }
 
     public struct MacOSGuestOptions: Sendable, Codable, Equatable {
+        /// Operating system started by the hypervisor for the environment image.
+        public enum BootOS: String, Sendable, Codable {
+            case darwin
+            case linux
+        }
+
         public enum NetworkBackend: String, Sendable, Codable, Equatable {
             case virtualizationNAT
             case vmnetShared
@@ -327,6 +333,7 @@ public struct ContainerConfiguration: Sendable, Codable {
             }
         }
 
+        public var bootOS: BootOS = .darwin
         public var snapshotEnabled: Bool
         public var guiEnabled: Bool
         public var agentPort: UInt32
@@ -343,6 +350,7 @@ public struct ContainerConfiguration: Sendable, Codable {
         public var machineState: MachineState?
 
         enum CodingKeys: String, CodingKey {
+            case bootOS
             case snapshotEnabled
             case guiEnabled
             case agentPort
@@ -381,6 +389,7 @@ public struct ContainerConfiguration: Sendable, Codable {
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            bootOS = try container.decodeIfPresent(BootOS.self, forKey: .bootOS) ?? .darwin
             snapshotEnabled = try container.decode(Bool.self, forKey: .snapshotEnabled)
             guiEnabled = try container.decode(Bool.self, forKey: .guiEnabled)
             agentPort = try container.decode(UInt32.self, forKey: .agentPort)
@@ -396,6 +405,7 @@ public struct ContainerConfiguration: Sendable, Codable {
 
         public func encode(to encoder: Encoder) throws {
             var container = encoder.container(keyedBy: CodingKeys.self)
+            if bootOS != .darwin { try container.encode(bootOS, forKey: .bootOS) }
             try container.encode(snapshotEnabled, forKey: .snapshotEnabled)
             try container.encode(guiEnabled, forKey: .guiEnabled)
             try container.encode(agentPort, forKey: .agentPort)

@@ -54,6 +54,30 @@ struct MacOSActiveMachineIdentity: Sendable {
         }
     }
 
+    /// The writable EFI variables and machine identifier belong to this sandbox.
+    func prepareLinuxEFI() throws -> (VZGenericPlatformConfiguration, VZEFIBootLoader) {
+        try validateDirectories()
+        let platform = VZGenericPlatformConfiguration()
+        let identifierURL = runtimeRootURL.appendingPathComponent("LinuxMachineIdentifier.bin")
+        if FileManager.default.fileExists(atPath: identifierURL.path) {
+            let data = try MacOSMachineIdentityBundleStore.readRegularFile(identifierURL, maximumSize: 4096)
+            guard let identifier = VZGenericMachineIdentifier(dataRepresentation: data) else {
+                throw SidecarRPCError(code: "activeIdentityInvalid", message: "invalid Linux machine identifier")
+            }
+            platform.machineIdentifier = identifier
+        } else {
+            try platform.machineIdentifier.dataRepresentation.write(to: identifierURL, options: .atomic)
+        }
+        let loader = VZEFIBootLoader()
+        let variables = runtimeRootURL.appendingPathComponent("EFIVariableStore")
+        if FileManager.default.fileExists(atPath: variables.path) {
+            loader.variableStore = VZEFIVariableStore(url: variables)
+        } else {
+            loader.variableStore = try VZEFIVariableStore(creatingVariableStoreAt: variables)
+        }
+        return (platform, loader)
+    }
+
     func hardwareModelData() throws -> Data {
         try validateDirectories()
         return try MacOSMachineIdentityBundleStore.readRegularFile(hardwareModelURL, maximumSize: 1024 * 1024)

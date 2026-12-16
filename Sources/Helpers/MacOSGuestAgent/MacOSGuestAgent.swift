@@ -30,6 +30,9 @@ struct MacOSGuestAgent: ParsableCommand {
     @Option(name: .long, help: "vsock listen port")
     var port: UInt32 = 27000
 
+    @Flag(name: .long, help: "Accept same-user connections on the GuestAgent Unix socket supplied by launchd")
+    var launchdSocket = false
+
     @Flag(name: .customLong("print-capabilities"), help: "Print advertised protocol capabilities as JSON and exit")
     var printCapabilities = false
 
@@ -40,14 +43,13 @@ struct MacOSGuestAgent: ParsableCommand {
             return
         }
         configureGuestAgentSignals()
-        logAgentInfo("starting guest agent on vsock port \(port)")
         logAgentStartupContext()
         do {
             try GuestDNSProxy.shared.restorePersistedConfigurationIfPresent()
         } catch {
             logAgentError("failed to restore DNS proxy configuration: \(describeError(error))")
         }
-        let listener = try VsockListener(port: port)
+        let listener = try launchdSocket ? GuestAgentListener(launchdSocket: "GuestAgent") : GuestAgentListener(port: port)
         try listener.serveForever()
     }
 
@@ -87,8 +89,42 @@ enum MacOSGuestAgentCapabilities {
     }
 }
 
-private final class VsockListener {
+private final class GuestAgentListener {
     private let listenFD: Int32
+    private let local: Bool
+
+    init(launchdSocket name: String) throws {
+        let output = UnsafeMutablePointer<UnsafeMutablePointer<Int32>>.allocate(capacity: 1)
+        defer { output.deallocate() }
+        var count = 0
+        let status = launch_activate_socket(name, output, &count)
+        guard status == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(status))
+        }
+        let descriptors = output.pointee
+        defer { free(descriptors) }
+        let sockets = UnsafeBufferPointer(start: descriptors, count: count)
+        var address = sockaddr_storage()
+        var length = socklen_t(MemoryLayout.size(ofValue: address))
+        guard sockets.count == 1, let fd = sockets.first,
+            withUnsafeMutablePointer(
+                to: &address,
+                { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+                }) == 0, address.ss_family == AF_UNIX
+        else {
+            for fd in sockets { Darwin.close(fd) }
+            throw POSIXError(.EINVAL)
+        }
+        do {
+            try setGuestAgentCloseOnExec(fd)
+        } catch {
+            Darwin.close(fd)
+            throw error
+        }
+        listenFD = fd
+        local = true
+    }
 
     init(port: UInt32) throws {
         let fd = socket(AF_VSOCK, Int32(SOCK_STREAM), 0)
@@ -132,6 +168,7 @@ private final class VsockListener {
         logAgentInfo("vsock listener listening on port \(port) backlog=16")
 
         self.listenFD = fd
+        local = false
         ownsFD = false
     }
 
@@ -141,6 +178,15 @@ private final class VsockListener {
 
     func serveForever() throws {
         while true {
+            if local {
+                let fd = try acceptGuestAgentConnection(from: listenFD, address: nil, addressLength: nil)
+                guard guestAgentLocalPeerMatches(fd: fd, uid: geteuid()) else {
+                    Darwin.close(fd)
+                    continue
+                }
+                serveGuestAgentConnection(fd: fd)
+                continue
+            }
             var clientAddr = sockaddr_vm()
             var clientLen = socklen_t(MemoryLayout<sockaddr_vm>.size)
             let clientFD = try withUnsafeMutablePointer(to: &clientAddr) { ptr in
@@ -1262,6 +1308,12 @@ private func connectLoopbackTCP(port: UInt32) throws -> Int32 {
                 : attemptDescriptions.joined(separator: "; ")
         ]
     )
+}
+
+func guestAgentLocalPeerMatches(fd: Int32, uid: uid_t) -> Bool {
+    var peerUID = uid_t.max
+    var peerGID = gid_t.max
+    return getpeereid(fd, &peerUID, &peerGID) == 0 && peerUID == uid
 }
 
 func setGuestAgentCloseOnExec(_ fd: Int32) throws {

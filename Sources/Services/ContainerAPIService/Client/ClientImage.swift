@@ -92,8 +92,7 @@ public struct ClientImage: Sendable {
 
     /// Resolve a listing from one index read. The first available platform for size
     /// accounting may differ from the platform requested for annotations.
-    package func resolvedDetails(for platform: Platform) async throws -> (size: Int64, annotations: [String: String], manifest: Manifest?) {
-        let index = try await index()
+    package func resolvedDetails(for platform: Platform, in index: Index) async throws -> (size: Int64, annotations: [String: String], manifest: Manifest?) {
         let details = try await platformDetails(for: platform, in: index)
         let size = await fullImageSize(in: index, using: details.loaded)
         return (size, details.annotations, details.loaded?.manifest)

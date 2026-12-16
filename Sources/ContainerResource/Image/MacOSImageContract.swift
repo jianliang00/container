@@ -34,6 +34,7 @@ public enum MacOSImageContractError: Error, Equatable {
     case missingWorkloadFormatAnnotation
     case invalidWorkloadFormatAnnotation(String)
     case invalidWorkloadPlatform(os: String, architecture: String)
+    case invalidLinuxBootDisk
     case workloadImageContainsSandboxLayers
 }
 
@@ -54,6 +55,8 @@ extension MacOSImageContractError: LocalizedError {
             return "invalid macOS workload format annotation value \(value)"
         case .invalidWorkloadPlatform(let os, let architecture):
             return "expected darwin/arm64 workload image config, got \(os)/\(architecture)"
+        case .invalidLinuxBootDisk:
+            return "linux/arm64 sandbox requires a single raw EFI boot disk"
         case .workloadImageContainsSandboxLayers:
             return "macOS workload image cannot include sandbox VM artifact layers"
         }
@@ -63,6 +66,28 @@ extension MacOSImageContractError: LocalizedError {
 public enum MacOSImageContract {
     public static let roleAnnotation = "org.apple.container.macos.image.role"
     public static let workloadFormatAnnotation = "org.apple.container.macos.workload.format"
+
+    public static let linuxBootDiskMediaType = "application/vnd.apple.container.linux.efi-disk.v1.raw"
+
+    public static func sandboxBootOS(in index: Index) -> ContainerConfiguration.MacOSGuestOptions.BootOS? {
+        for os in [ContainerConfiguration.MacOSGuestOptions.BootOS.darwin, .linux] {
+            let platform = Platform(arch: "arm64", os: os.rawValue)
+            if index.manifests.contains(where: { $0.platform?.os == platform.os && $0.platform == platform }) {
+                return os
+            }
+        }
+        return nil
+    }
+
+    public static func linuxBootDisk(descriptorAnnotations: [String: String]?, manifest: Manifest) throws -> Descriptor {
+        guard try role(descriptorAnnotations: descriptorAnnotations, manifestAnnotations: manifest.annotations) == .sandbox else {
+            throw MacOSImageContractError.sandboxImageRequired
+        }
+        guard manifest.layers.count == 1, let disk = manifest.layers.first, disk.mediaType == linuxBootDiskMediaType, disk.size > 0 else {
+            throw MacOSImageContractError.invalidLinuxBootDisk
+        }
+        return disk
+    }
 
     public static func annotations(for role: MacOSImageRole) -> [String: String] {
         var annotations = [roleAnnotation: role.rawValue]
@@ -167,6 +192,7 @@ public enum MacOSImageContract {
         }
 
         let sandboxLayerMediaTypes = Set([
+            linuxBootDiskMediaType,
             MacOSImageOCIMediaTypes.hardwareModel,
             MacOSImageOCIMediaTypes.auxiliaryStorage,
             MacOSImageOCIMediaTypes.diskImage,

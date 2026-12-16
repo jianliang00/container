@@ -188,6 +188,20 @@ struct CRIShimCoreMappingTests {
     }
 
     @Test
+    func sandboxConfigurationPreservesBootOSAndRuntimeMetadata() throws {
+        for bootOS in [ContainerConfiguration.MacOSGuestOptions.BootOS.darwin, .linux] {
+            var image = CRIShimImageRecord(reference: "example.com/env", digest: "sha256:sandbox", size: 1)
+            image.bootOS = bootOS
+            let configuration = try makeCRIShimSandboxConfiguration(
+                id: "sandbox", request: .init(), handler: resolvedRuntimeHandler, sandboxImage: image)
+            let persisted = try JSONDecoder().decode(ContainerConfiguration.self, from: JSONEncoder().encode(configuration))
+            #expect(persisted.macosGuest?.bootOS == bootOS)
+            #expect(persisted.runtimeHandler == "container-runtime-macos")
+            #expect(persisted.platform.os == "darwin")
+        }
+    }
+
+    @Test
     func embedsSandboxMetadataInCoreLabelsForStartupReconcile() throws {
         var request = Runtime_V1_RunPodSandboxRequest()
         request.config.labels = ["app": "demo"]

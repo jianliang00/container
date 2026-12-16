@@ -3971,7 +3971,8 @@ final class SidecarControlServer: @unchecked Sendable {
         port: UInt32, processID: String, exec: MacOSSidecarExecRequestPayload,
         clientFD: Int32? = nil, didStart: ((ProcessStreamSession) -> Void)? = nil
     ) throws {
-        let deadline = sidecarReadDeadline(timeoutSeconds: MacOSGuestProcessProtocol.processStartTimeoutSeconds)
+        let deadline = sidecarReadDeadline(timeoutSeconds: exec.startDispatchTimeout)
+        let ackDeadline = exec.durableExecutionID == nil ? sidecarReadDeadline(timeoutSeconds: exec.startTimeout) : deadline
         guard checkpointAdmissionLock.lock(before: Date(timeIntervalSinceNow: MacOSGuestProcessProtocol.processStartTimeoutSeconds)) else {
             throw ContainerizationError(.timeout, message: "process start admission timed out")
         }
@@ -4097,7 +4098,7 @@ final class SidecarControlServer: @unchecked Sendable {
                 timeoutMilliseconds: try sidecarRemainingReadMilliseconds(until: deadline)
             )
             trace.record(.sent)
-            let remainingSeconds = Double(try sidecarRemainingReadMilliseconds(until: deadline)) / 1_000
+            let remainingSeconds = Double(try sidecarRemainingReadMilliseconds(until: ackDeadline)) / 1_000
             let handshake = try waitForProcessStartAck(
                 fd: fd,
                 expectedProcessID: guestProcessID,

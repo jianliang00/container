@@ -92,11 +92,12 @@ values or treat them as synchronized timestamps.
 | Guest, durable retry | `processReused` instead of spawn stages | Reattaching to an existing durable process without spawning it again |
 | Either endpoint | `failed` | The startup operation failed; preceding stages locate the last completed boundary |
 
-The sidecar allows ten seconds for checkpoint admission, guest readiness and
-dispatch. For temporary processes on guests advertising `boundedProcessStartV1`,
-it then waits up to ten seconds for the startup ACK. Durable starts use the
-remaining time from the original ten seconds. Guests without this capability
-always use the remaining time capped at three seconds.
+Temporary starts have a twenty-second deadline. Checkpoint admission is capped
+at ten seconds. The sidecar can reconnect before dispatch until the seventeenth
+second, reserving three seconds for the startup ACK. On guests advertising
+`boundedProcessStartV1`, the ACK gets up to ten seconds after dispatch, bounded
+by the overall deadline. Older guests get up to three seconds. Durable starts
+keep a single ten-second deadline across admission, dispatch and ACK.
 
 The control client allows two seconds of transport and cleanup margin, giving
 temporary starts a maximum response wait of 22 seconds and durable starts 12

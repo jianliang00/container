@@ -33,11 +33,14 @@ startup. Once the clock request is sent, a missing or invalid result fails start
 without reconnecting or replaying the request.
 
 Process startup uses the same ready-stream recovery before sending a process
-inspection or exec frame. Admission, connection, readiness and dispatch share
-ten seconds. A temporary process on a guest advertising `boundedProcessStartV1`
-gets a separate ten seconds for its startup acknowledgement. Durable starts
-use the remaining budget. Older guests have at most three seconds to acknowledge
-within the original deadline. Only durable starts can be retried after dispatch.
+inspection or exec frame. Temporary commands are sent at most once and reserve
+time for acknowledgement within their twenty-second deadline. Durable starts
+retain a ten-second deadline and support retries by execution ID. See the
+[process startup timing](macos-guest-workload-user-bootstrap.md) for details.
+
+Filesystem transfers and directory listings retry stream setup only before
+sending their first request. The handshake and the first response share the
+existing eight-second deadline. A missing response does not trigger a replay.
 
 The guest listener isolates accepted-client initialization failures. Socket setup
 errors close only that client's descriptors and identify the failing system call

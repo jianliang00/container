@@ -1469,9 +1469,10 @@ struct SidecarControlServerTests {
 
     @Test
     func processStartRecoversReadyStreamWithoutReplayingExec() throws {
-        let first = try makeSocketPair()
-        let second = try makeSocketPair()
-        let pending = LockedValue([first.server, second.server])
+        // Four silent streams consume more than the old ten-second deadline.
+        let stalled = try (0..<4).map { _ in try makeSocketPair() }
+        let ready = try makeSocketPair()
+        let pending = LockedValue(stalled.map { $0.server } + [ready.server])
         let calls = LockedValue(0)
         let server = makeServer(processConnectionFactory: { _ in
             calls.withLock { $0 += 1 }
@@ -1482,27 +1483,27 @@ struct SidecarControlServerTests {
         defer {
             server._testCloseAllProcessSessions()
             for fd in pending.withLock({ $0 }) { closeIfValid(fd) }
-            closeIfValid(first.peer)
-            closeIfValid(second.peer)
+            for pair in stalled { closeIfValid(pair.peer) }
+            closeIfValid(ready.peer)
         }
         Thread.detachNewThread {
             defer { done.signal() }
             do {
                 try MacOSSidecarSocketIO.writeJSONFrame(
-                    SidecarGuestAgentFrame(type: .ready, capabilities: [MacOSGuestProcessProtocol.boundedProcessStartV1]), fd: second.peer
+                    SidecarGuestAgentFrame(type: .ready, capabilities: [MacOSGuestProcessProtocol.boundedProcessStartV1]), fd: ready.peer
                 )
-                let request = try MacOSSidecarSocketIO.readJSONFrame(SidecarGuestAgentFrame.self, fd: second.peer, timeoutMilliseconds: 10_000)
+                let request = try MacOSSidecarSocketIO.readJSONFrame(SidecarGuestAgentFrame.self, fd: ready.peer, timeoutMilliseconds: 20_000)
                 #expect(request.type == .exec && request.id == "ready-retry")
                 // Retaining ready capabilities must also retain the extended ACK budget.
                 usleep(3_200_000)
-                try MacOSSidecarSocketIO.writeJSONFrame(SidecarGuestAgentFrame.ack(id: "ready-retry"), fd: second.peer)
+                try MacOSSidecarSocketIO.writeJSONFrame(SidecarGuestAgentFrame.ack(id: "ready-retry"), fd: ready.peer)
             } catch { guestError.withLock { $0 = error } }
         }
         try server._testStartProcessStream(processID: "ready-retry", exec: .init(executable: "/bin/true"))
         #expect(done.wait(timeout: .now() + 2) == .success)
         if let error = guestError.withLock({ $0 }) { throw error }
-        #expect(calls.withLock { $0 } == 2)
-        try expectEOF(fd: first.peer)
+        #expect(calls.withLock { $0 } == stalled.count + 1)
+        for pair in stalled { try expectEOF(fd: pair.peer) }
         #expect(server._testHasProcessSession(processID: "ready-retry"))
     }
 

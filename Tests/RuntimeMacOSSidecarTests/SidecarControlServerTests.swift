@@ -227,6 +227,44 @@ struct SidecarControlServerTests {
     }
 
     @Test
+    func filesystemBeginRecoversReadyTimeoutBeforeSendingAnInlineWrite() throws {
+        signal(SIGPIPE, SIG_IGN)
+        let stalled = try makeSocketPair()
+        let ready = try makeSocketPair()
+        let pending = LockedValue([stalled.server, ready.server])
+        let socketPath = "/tmp/sidecar-fs-ready-\(UUID().uuidString).sock"
+        let server = makeServer(
+            socketPath: socketPath,
+            processConnectionFactory: { _ in
+                try #require(pending.withLock { $0.isEmpty ? nil : $0.removeFirst() })
+            }
+        )
+        defer {
+            server.stop()
+            for fd in pending.withLock({ $0 }) { closeIfValid(fd) }
+            closeIfValid(stalled.peer)
+            closeIfValid(ready.peer)
+        }
+        try server._testSetVMLifecycleRunning()
+        try server.start()
+        try writeGuestReady(fd: ready.peer)
+
+        let client = try MacOSSidecarSocketIO.connectUnixSocket(path: socketPath)
+        defer { closeIfValid(client) }
+        let payload = MacOSSidecarFSBeginRequestPayload(
+            txID: "inline", op: .writeFile, path: "/tmp/meta.json", inlineData: Data("{}".utf8), autoCommit: true
+        )
+        try writeRequest(.init(method: .fsBegin, port: 27_000, fsBegin: payload), to: client)
+        let frame = try MacOSSidecarSocketIO.readJSONFrame(SidecarGuestAgentFrame.self, fd: ready.peer, timeoutMilliseconds: 6_000)
+        try expectEOF(fd: stalled.peer)
+        #expect(frame.type == .fsBegin)
+        try MacOSSidecarSocketIO.writeJSONFrame(SidecarGuestAgentFrame.ack(id: payload.txID), fd: ready.peer)
+        #expect(try responseFrame(fd: client).ok)
+        try expectEOF(fd: ready.peer)
+        #expect(!server._testHasFSSession(txID: payload.txID))
+    }
+
+    @Test
     func unresponsiveFilesystemBeginDoesNotBlockProcessControlOrClaimEvents() throws {
         signal(SIGPIPE, SIG_IGN)
         let filesystem = try makeSocketPair()

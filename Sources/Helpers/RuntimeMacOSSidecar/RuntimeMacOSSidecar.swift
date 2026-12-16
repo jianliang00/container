@@ -3711,11 +3711,11 @@ final class SidecarControlServer: @unchecked Sendable {
                 "digest": payload.digest ?? "-",
             ]
         )
-        let fd = try connectGuestStream(port: port)
+        let connection = try connectFilesystemStream(port: port, deadline: deadline)
+        let fd = connection.fd
 
         do {
-            let capabilities = try waitForGuestAgentReadyWithTimeout(fd: fd, timeoutSeconds: 3)
-            if payload.op == .projectedVolume, !capabilities.contains("projectedVolumeV1") {
+            if payload.op == .projectedVolume, !connection.capabilities.contains("projectedVolumeV1") {
                 throw ContainerizationError(.unsupported, message: "guest agent does not support projected volumes; use the sandbox paired with this node package")
             }
             _ = try exchangeFilesystemFrame(.fsBegin(payload), fd: fd, txID: payload.txID, deadline: deadline)
@@ -3803,10 +3803,9 @@ final class SidecarControlServer: @unchecked Sendable {
                 "owner_client_fd": "\(clientFD)",
             ]
         )
-        let fd = try connectGuestStream(port: port)
+        let fd = try connectFilesystemStream(port: port, deadline: deadline).fd
 
         do {
-            _ = try waitForGuestAgentReadyWithTimeout(fd: fd, timeoutSeconds: 3)
             let responseData = try exchangeFilesystemFrame(.fsReadBegin(payload), fd: fd, txID: payload.txID, deadline: deadline)
             guard let responseData else {
                 throw ContainerizationError(.internalError, message: "filesystem read begin ack missing response data for \(payload.txID)")
@@ -3867,14 +3866,13 @@ final class SidecarControlServer: @unchecked Sendable {
     private func listDir(port: UInt32, path: String, txID: String) throws -> [MacOSSidecarFSListDirEntry] {
         log.info("filesystem listdir", metadata: ["tx_id": "\(txID)", "path": "\(path)", "port": "\(port)"])
         let deadline = sidecarReadDeadline(timeoutSeconds: filesystemRequestTimeoutSeconds)
-        let fd = try connectGuestStream(port: port)
+        let fd = try connectFilesystemStream(port: port, deadline: deadline).fd
         defer {
             _ = Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
         }
 
         do {
-            _ = try waitForGuestAgentReadyWithTimeout(fd: fd, timeoutSeconds: 3)
             let responseData = try exchangeFilesystemFrame(.fsListDir(txID: txID, path: path), fd: fd, txID: txID, deadline: deadline)
             guard let responseData else {
                 throw ContainerizationError(.internalError, message: "filesystem listdir ack missing response data for \(txID)")
@@ -4185,6 +4183,19 @@ final class SidecarControlServer: @unchecked Sendable {
                 Darwin.close(fd)
             }
             throw error
+        }
+    }
+
+    private func connectFilesystemStream(port: UInt32, deadline: UInt64) throws -> GuestAgentHandshake.Connection {
+        // Reconnect only before dispatch. The handshake and the first frame share the request deadline.
+        try syncValue { [self] in
+            try await GuestAgentHandshake.connect(
+                timeoutSeconds: Double(try sidecarRemainingReadMilliseconds(until: deadline)) / 1_000,
+                connect: { [self] timeout in try await openProcessStream(port: port, timeoutSeconds: timeout) },
+                onRetry: { [log] attempt, error in
+                    log.warning("guest filesystem handshake retry", metadata: ["attempt": "\(attempt)", "error": "\(error)"])
+                }
+            )
         }
     }
 

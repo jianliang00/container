@@ -48,8 +48,7 @@ enum MacOSGuestNetworkReadiness {
                 let observed = interfaces(from: output)
                 if expected.isSubset(of: Set(observed.map(\.mac))) { return }
                 lastInventory = observed.map { "\($0.name)=\($0.mac)" }.joined(separator: ",")
-            } catch let error as POSIXError where error.code == .ETIMEDOUT {
-                // A read-only inventory attempt can expire before the overall readiness deadline.
+            } catch  where isInventoryTimeout(error) {
                 try Task.checkCancellation()
                 lastInventory = "inventory timed out"
             }
@@ -63,6 +62,12 @@ enum MacOSGuestNetworkReadiness {
             .timeout,
             message: "guest network interfaces did not become ready: requested=\(expectedMACAddresses.joined(separator: ",")), observed=\(lastInventory)"
         )
+    }
+
+    // The ready handshake wraps its timeout, while inventory reads can return ETIMEDOUT directly.
+    private static func isInventoryTimeout(_ error: Error) -> Bool {
+        if let error = error as? ContainerizationError { return error.code == .timeout }
+        return (error as? POSIXError)?.code == .ETIMEDOUT
     }
 
     private static func interfaces(from output: String) -> [(name: String, mac: String)] {

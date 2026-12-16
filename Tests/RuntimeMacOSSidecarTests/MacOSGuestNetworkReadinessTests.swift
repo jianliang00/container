@@ -76,19 +76,37 @@ struct MacOSGuestNetworkReadinessTests {
     }
 
     @Test
-    func inventoryTimeoutRetriesWithRemainingBudget() async throws {
-        let probe = Probe(["timeout", Self.inventory(Self.first)])
+    func inventoryAndHandshakeTimeoutsShareReadinessBudget() async throws {
+        let probe = Probe(["inventory", "handshake", Self.inventory(Self.first)])
         try await MacOSGuestNetworkReadiness.wait(
             expectedMACAddresses: [Self.first], timeoutSeconds: 1, pollIntervalSeconds: 0.001,
             observe: { budget in
                 let output = await probe.observe(budget)
-                if output == "timeout" { throw POSIXError(.ETIMEDOUT) }
-                return output
+                switch output {
+                case "inventory": throw POSIXError(.ETIMEDOUT)
+                case "handshake": throw ContainerizationError(.timeout, message: "timed out waiting for guest-agent ready frame")
+                default: return output
+                }
             }
         )
         let budgets = await probe.budgets
-        try #require(budgets.count == 2)
-        #expect(budgets[1] > 0 && budgets[1] < budgets[0])
+        #expect(budgets.count == 3)
+        #expect(zip(budgets, budgets.dropFirst()).allSatisfy { $0 > $1 && $1 > 0 })
+    }
+
+    @Test
+    func guestAgentFailureIsNotRetried() async {
+        let probe = Probe([Self.inventory(Self.first)])
+        do {
+            try await MacOSGuestNetworkReadiness.wait(expectedMACAddresses: [Self.first], timeoutSeconds: 1, pollIntervalSeconds: 0.001) { budget in
+                _ = await probe.observe(budget)
+                throw ContainerizationError(.internalError, message: "guest-agent exited before ready")
+            }
+            Issue.record("accepted a failed handshake")
+        } catch let error as ContainerizationError {
+            #expect(error.code == .internalError)
+        } catch { Issue.record("unexpected error: \(error)") }
+        #expect(await probe.budgets.count == 1)
     }
 
     @Test

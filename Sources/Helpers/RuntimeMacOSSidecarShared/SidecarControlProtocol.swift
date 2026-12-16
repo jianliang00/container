@@ -226,6 +226,29 @@ public struct MacOSSidecarExecRequestPayload: Codable, Sendable {
     /// at-least-once when the caller does not persist this cursor.
     public let replayCursor: UInt64?
 
+    private static let legacyAckTimeout: TimeInterval = 3
+
+    package var startTimeout: TimeInterval {
+        let window = MacOSGuestProcessProtocol.processStartTimeoutSeconds
+        return durableExecutionID == nil ? 2 * window : window
+    }
+
+    // A temporary command cannot be replayed. Stop reconnecting in time to
+    // leave at least the legacy ACK window, even when guest readiness is slow.
+    package var startDispatchTimeout: TimeInterval {
+        durableExecutionID == nil ? startTimeout - Self.legacyAckTimeout : startTimeout
+    }
+
+    package func startAckTimeout(remainingSeconds: TimeInterval, capabilities: Set<String>) -> TimeInterval {
+        let bounded = capabilities.contains(MacOSGuestProcessProtocol.boundedProcessStartV1)
+        // The guest bounds its own exec wait. Allow for scheduling and transport
+        // on either side without extending the host's overall deadline.
+        return bounded ? remainingSeconds : min(remainingSeconds, Self.legacyAckTimeout)
+    }
+
+    // Include the transport and cleanup margin in the client deadline.
+    package var startResponseTimeout: TimeInterval { startTimeout + 2 }
+
     public init(
         executable: String,
         arguments: [String] = [],

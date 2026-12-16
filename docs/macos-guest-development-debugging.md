@@ -334,7 +334,7 @@ After a sandbox boots successfully through `container-runtime-macos`, the helper
 
 - `<container-root>/guest-agent.log`
 
-That mirror is best-effort. If bootstrap fails before the helper can start the background log follower, fall back to the in-guest path.
+The host mirror starts with the last 200 lines and follows new entries across log rotation. For earlier entries, or if bootstrap fails before the follower starts, read the original log inside the guest.
 
 ### 6.3 Run the Agent in the Foreground
 

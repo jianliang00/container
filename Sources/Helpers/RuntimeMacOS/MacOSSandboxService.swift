@@ -3639,7 +3639,9 @@ extension MacOSSandboxService {
                 processID: processID,
                 config: ProcessConfiguration(
                     executable: "/usr/bin/tail",
-                    arguments: ["-n", "+1", "-F", Self.guestAgentLogGuestPath],
+                    // The image can contain logs from earlier boots. Limit the
+                    // initial backlog during guest startup.
+                    arguments: ["-n", "200", "-F", Self.guestAgentLogGuestPath],
                     environment: [],
                     workingDirectory: "/",
                     terminal: false,

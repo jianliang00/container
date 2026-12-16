@@ -95,9 +95,10 @@ values or treat them as synchronized timestamps.
 Temporary starts have a twenty-second deadline. Checkpoint admission is capped
 at ten seconds. The sidecar can reconnect before dispatch until the seventeenth
 second, reserving three seconds for the startup ACK. On guests advertising
-`boundedProcessStartV1`, the ACK gets up to ten seconds after dispatch, bounded
-by the overall deadline. Older guests get up to three seconds. Durable starts
-keep a single ten-second deadline across admission, dispatch and ACK.
+`boundedProcessStartV1`, the sidecar waits for the ACK until the overall
+deadline. This includes guest scheduling and transport time around the guest's
+own ten-second exec-status wait. Older guests get up to three seconds. Durable
+starts keep a single ten-second deadline across admission, dispatch and ACK.
 
 The control client allows two seconds of transport and cleanup margin, giving
 temporary starts a maximum response wait of 22 seconds and durable starts 12

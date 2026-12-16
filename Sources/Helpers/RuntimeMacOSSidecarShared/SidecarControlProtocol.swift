@@ -241,7 +241,9 @@ public struct MacOSSidecarExecRequestPayload: Codable, Sendable {
 
     package func startAckTimeout(remainingSeconds: TimeInterval, capabilities: Set<String>) -> TimeInterval {
         let bounded = capabilities.contains(MacOSGuestProcessProtocol.boundedProcessStartV1)
-        return min(remainingSeconds, bounded ? MacOSGuestProcessProtocol.processStartTimeoutSeconds : Self.legacyAckTimeout)
+        // The guest bounds its own exec wait. Allow for scheduling and transport
+        // on either side without extending the host's overall deadline.
+        return bounded ? remainingSeconds : min(remainingSeconds, Self.legacyAckTimeout)
     }
 
     // Include the transport and cleanup margin in the client deadline.

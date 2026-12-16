@@ -29,7 +29,7 @@ struct SidecarControlProtocolTests {
 
         #expect(temporary.startTimeout == 20)
         #expect(temporary.startDispatchTimeout == 17)
-        #expect(temporary.startAckTimeout(remainingSeconds: 15.6, capabilities: bounded) == 10)
+        #expect(temporary.startAckTimeout(remainingSeconds: 15.6, capabilities: bounded) == 15.6)
         #expect(temporary.startAckTimeout(remainingSeconds: 5.6, capabilities: bounded) == 5.6)
         #expect(temporary.startResponseTimeout == 22)
         #expect(durable.startTimeout == 10)

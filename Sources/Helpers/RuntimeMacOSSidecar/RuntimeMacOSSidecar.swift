@@ -543,7 +543,15 @@ struct SidecarGuestAgentFrame: Codable {
 actor MacOSSidecarService {
     private static let bootstrapGuestAgentRetryDelayNanoseconds: UInt64 = 500_000_000
     private static let bootstrapGuestAgentMaxAttempts = 120
+    /// Allow extra time for the guest agent to become ready during a Linux EFI cold boot.
+    private static let bootstrapGuestAgentMaxAttemptsLinux = 360
     private static let bootstrapGuestAgentReadyTimeoutSeconds: TimeInterval = 3
+
+    static func guestAgentBootstrapMaxAttempts(
+        bootOS: ContainerConfiguration.MacOSGuestOptions.BootOS
+    ) -> Int {
+        bootOS == .linux ? bootstrapGuestAgentMaxAttemptsLinux : bootstrapGuestAgentMaxAttempts
+    }
 
     private final class UnsafeSendableBox<T>: @unchecked Sendable {
         let value: T
@@ -606,6 +614,8 @@ actor MacOSSidecarService {
     private var currentCompatibility: MacOSMachineStateCompatibilityDescription?
     private var lifecycle = MacOSVMLifecycleCoordinator()
     private var nativeDiskLease: FileHandle?
+    private var linuxConsoleReadEnd: UnsafeSendableBox<FileHandle>?
+    private var linuxConsoleReader: Task<Void, Never>?
 
     private var state: MacOSVMRuntimeState { lifecycle.state }
 
@@ -681,6 +691,7 @@ actor MacOSSidecarService {
                     case .guestAgentReady:
                         try await initializeGuest(
                             port: agentPort,
+                            bootOS: config.macosGuest?.bootOS ?? .darwin,
                             namingSandboxID: guiEnabled ? config.id : nil,
                             restorePreparedNetwork: config.macosGuest?.networkBackend != .vmnetShared
                         )
@@ -1322,6 +1333,10 @@ actor MacOSSidecarService {
         vmDelegate = nil
         currentCompatibility = nil
         nbdObservers = []
+        // The reader ends by itself once the virtual machine lets go of the console; cancelling the task
+        // would leave its blocked read behind.
+        linuxConsoleReader = nil
+        linuxConsoleReadEnd = nil
         discardPreparedNetworkResources()
         nativeDiskLease = nil
     }
@@ -1386,8 +1401,13 @@ actor MacOSSidecarService {
         }
     }
 
-    private func initializeGuest(port: UInt32, namingSandboxID: String?, restorePreparedNetwork: Bool) async throws {
-        let fd = try await connectToReadyGuestAgentDuringBootstrap(port: port)
+    private func initializeGuest(
+        port: UInt32,
+        bootOS: ContainerConfiguration.MacOSGuestOptions.BootOS,
+        namingSandboxID: String?,
+        restorePreparedNetwork: Bool
+    ) async throws {
+        let fd = try await connectToReadyGuestAgentDuringBootstrap(port: port, bootOS: bootOS)
         defer {
             _ = Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
@@ -1397,9 +1417,12 @@ actor MacOSSidecarService {
         }
     }
 
-    private func connectToReadyGuestAgentDuringBootstrap(port: UInt32) async throws -> Int32 {
+    private func connectToReadyGuestAgentDuringBootstrap(
+        port: UInt32,
+        bootOS: ContainerConfiguration.MacOSGuestOptions.BootOS
+    ) async throws -> Int32 {
         try await GuestAgentBootstrapRetrier.run(
-            maxAttempts: Self.bootstrapGuestAgentMaxAttempts,
+            maxAttempts: Self.guestAgentBootstrapMaxAttempts(bootOS: bootOS),
             retryDelayNanoseconds: Self.bootstrapGuestAgentRetryDelayNanoseconds
         ) { [self] attempt, maxAttempts in
             if shouldLogBootstrapGuestAgentAttempt(attempt, maxAttempts: maxAttempts) {
@@ -1686,20 +1709,50 @@ actor MacOSSidecarService {
         restoring: Bool
     ) async throws -> VZVirtualMachineConfiguration {
         let storage = try MacOSBlockDeviceBuilder.build(rootURL: rootURL, options: containerConfig.macosGuest, log: log)
-        let hardwareData = try identity.hardwareModelData()
-        guard let hardwareModel = VZMacHardwareModel(dataRepresentation: hardwareData) else {
-            throw ContainerizationError(.invalidState, message: "invalid hardware model data")
-        }
-        let machineIdentifier = try identity.loadOrCreateMachineIdentifier(allowCreation: !restoring)
-
-        let platform = VZMacPlatformConfiguration()
-        platform.hardwareModel = hardwareModel
-        platform.machineIdentifier = machineIdentifier
-        platform.auxiliaryStorage = VZMacAuxiliaryStorage(url: try identity.prepareAuxiliaryStorage(allowCreation: !restoring))
-
         let vmConfiguration = VZVirtualMachineConfiguration()
-        vmConfiguration.bootLoader = VZMacOSBootLoader()
-        vmConfiguration.platform = platform
+        let hardwareData: Data?
+        let identifierData: Data
+        let bootOS = containerConfig.macosGuest?.bootOS ?? .darwin
+        switch bootOS {
+        case .linux:
+            guard !restoring, containerConfig.macosGuest?.machineState == nil else {
+                throw ContainerizationError(.unsupported, message: "Linux EFI boot does not support macOS machine state")
+            }
+            let (platform, loader) = try identity.prepareLinuxEFI()
+            vmConfiguration.platform = platform
+            vmConfiguration.bootLoader = loader
+            vmConfiguration.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+            let graphics = VZVirtioGraphicsDeviceConfiguration()
+            graphics.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: 1440, heightInPixels: 900)]
+            vmConfiguration.graphicsDevices = [graphics]
+            // The serial console is the only view of a Linux guest that does not reach its agent; its
+            // lines go to this sidecar's log.
+            let consolePipe = Pipe()
+            let console = VZVirtioConsoleDeviceConfiguration()
+            let consolePort = VZVirtioConsolePortConfiguration()
+            consolePort.isConsole = true
+            consolePort.attachment = VZFileHandleSerialPortAttachment(
+                fileHandleForReading: nil, fileHandleForWriting: consolePipe.fileHandleForWriting)
+            console.ports[0] = consolePort
+            vmConfiguration.consoleDevices = [console]
+            linuxConsoleReadEnd = UnsafeSendableBox(consolePipe.fileHandleForReading)
+            identifierData = platform.machineIdentifier.dataRepresentation
+            hardwareData = nil
+        case .darwin:
+            let data = try identity.hardwareModelData()
+            guard let hardwareModel = VZMacHardwareModel(dataRepresentation: data) else {
+                throw ContainerizationError(.invalidState, message: "invalid hardware model data")
+            }
+            let platform = VZMacPlatformConfiguration()
+            platform.hardwareModel = hardwareModel
+            platform.machineIdentifier = try identity.loadOrCreateMachineIdentifier(allowCreation: !restoring)
+            platform.auxiliaryStorage = VZMacAuxiliaryStorage(url: try identity.prepareAuxiliaryStorage(allowCreation: !restoring))
+            vmConfiguration.platform = platform
+            vmConfiguration.bootLoader = VZMacOSBootLoader()
+            vmConfiguration.graphicsDevices = [createGraphicsDevice()]
+            hardwareData = data
+            identifierData = platform.machineIdentifier.dataRepresentation
+        }
         let resources = try MacOSVirtualMachineResources(
             cpus: containerConfig.resources.cpus, memoryInBytes: containerConfig.resources.memoryInBytes)
         vmConfiguration.cpuCount = resources.cpus
@@ -1712,7 +1765,7 @@ actor MacOSSidecarService {
         let preparedNetwork = try await networkBackend.prepareNetwork(
             containerConfig: containerConfig,
             existingLease: existingLease,
-            virtualMachineIdentity: machineIdentifier.dataRepresentation,
+            virtualMachineIdentity: identifierData,
             log: log
         )
         networkLease = preparedNetwork.lease
@@ -1733,21 +1786,23 @@ actor MacOSSidecarService {
         )
         vmConfiguration.socketDevices = [VZVirtioSocketDeviceConfiguration()]
         vmConfiguration.directorySharingDevices = try createDirectorySharingDevices(containerConfig: containerConfig)
-        vmConfiguration.graphicsDevices = [createGraphicsDevice()]
         if containerConfig.macosGuest?.guiEnabled == true {
             vmConfiguration.keyboards = [VZUSBKeyboardConfiguration()]
             vmConfiguration.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
         }
         try vmConfiguration.validate()
-        currentCompatibility = try MacOSCompatibilityDescriptionBuilder.make(
-            containerConfig: containerConfig,
-            hardwareModelData: hardwareData,
-            machineIdentifierData: machineIdentifier.dataRepresentation,
-            networkDeviceMACAddresses: preparedNetwork.devices.compactMap {
-                ($0 as? VZVirtioNetworkDeviceConfiguration)?.macAddress.description
-            },
-            storageDescriptions: storage.descriptions
-        )
+        if let hardwareData {
+            currentCompatibility = try MacOSCompatibilityDescriptionBuilder.make(
+                containerConfig: containerConfig,
+                hardwareModelData: hardwareData,
+                machineIdentifierData: identifierData,
+                networkDeviceMACAddresses: preparedNetwork.devices.compactMap {
+                    ($0 as? VZVirtioNetworkDeviceConfiguration)?.macAddress.description
+                },
+                storageDescriptions: storage.descriptions
+            )
+        }
+        log.info("configured sandbox VM", metadata: ["bootOS": "\(bootOS.rawValue)", "image": "\(containerConfig.image.digest)"])
         return vmConfiguration
     }
 
@@ -1966,6 +2021,27 @@ actor MacOSSidecarService {
             DispatchQueue.main.async {
                 vmBox.value.start { result in
                     continuation.resume(with: result)
+                }
+            }
+        }
+        startLinuxConsoleLogging()
+    }
+
+    private func startLinuxConsoleLogging() {
+        guard linuxConsoleReader == nil, let readEnd = linuxConsoleReadEnd else { return }
+        let log = self.log
+        log.info("linux guest console attached")
+        linuxConsoleReader = Task.detached {
+            var splitter = LinuxConsoleLineSplitter()
+            while true {
+                // Read short bursts as they arrive so a quiet guest can still report boot progress.
+                let data = readEnd.value.availableData
+                if data.isEmpty {
+                    log.info("linux guest console closed")
+                    return
+                }
+                for line in splitter.feed([UInt8](data)) {
+                    log.debug("linux guest console", metadata: ["line": "\(line)"])
                 }
             }
         }

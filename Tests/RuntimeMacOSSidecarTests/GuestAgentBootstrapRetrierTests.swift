@@ -21,6 +21,14 @@ import Testing
 
 struct GuestAgentBootstrapRetrierTests {
     @Test
+    func linuxEFIBootAllowsMoreGuestAgentConnectionAttempts() {
+        let darwin = MacOSSidecarService.guestAgentBootstrapMaxAttempts(bootOS: .darwin)
+        let linux = MacOSSidecarService.guestAgentBootstrapMaxAttempts(bootOS: .linux)
+        #expect(darwin == 120)
+        #expect(linux > darwin)
+    }
+
+    @Test
     func retriesUntilOperationSucceeds() async throws {
         let counter = AttemptCounter()
 

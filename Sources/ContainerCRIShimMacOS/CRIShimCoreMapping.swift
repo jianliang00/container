@@ -83,6 +83,10 @@ func makeCRIShimSandboxConfiguration(
         imageParentCount: sandboxImage.nativeASIFParentCount
     )
 
+    if sandboxImage.bootOS == .linux, machineState.machineState != nil {
+        throw CRIShimError.unsupported("linux EFI environments require cold boot with a private disk")
+    }
+
     var configuration = ContainerConfiguration(
         id: metadata?.runtimeSandboxID ?? sandboxID,
         image: try makeCRIShimImageDescription(sandboxImage, requestedReference: handler.sandboxImage),
@@ -139,6 +143,7 @@ func makeCRIShimSandboxConfiguration(
         blockDevices: machineState.blockDevices,
         machineState: machineState.machineState
     )
+    configuration.macosGuest?.bootOS = sandboxImage.bootOS
     return configuration
 }
 

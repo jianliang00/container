@@ -21,6 +21,35 @@ import Testing
 
 struct MacOSImageContractTests {
     @Test
+    func sandboxBootOSSelectionUsesSupportedArm64Manifests() {
+        func descriptor(_ os: String, _ arch: String, _ variant: String? = nil) -> Descriptor {
+            .init(mediaType: MediaTypes.imageManifest, digest: "sha256:manifest", size: 1, platform: .init(arch: arch, os: os, variant: variant))
+        }
+        let linux = descriptor("linux", "arm64", "v8")
+        let darwin = descriptor("darwin", "arm64")
+        #expect(MacOSImageContract.sandboxBootOS(in: .init(manifests: [linux])) == .linux)
+        #expect(MacOSImageContract.sandboxBootOS(in: .init(manifests: [linux, darwin])) == .darwin)
+        #expect(MacOSImageContract.sandboxBootOS(in: .init(manifests: [descriptor("linux", "amd64")])) == nil)
+    }
+
+    @Test
+    func linuxEFIDiskRequiresSandboxRoleAndOneRawDisk() throws {
+        let disk = Descriptor(mediaType: MacOSImageContract.linuxBootDiskMediaType, digest: "sha256:disk", size: 4096)
+        let role = MacOSImageContract.annotations(for: .sandbox)
+        let manifest = Manifest(config: sandboxManifest().config, layers: [disk], annotations: role)
+        #expect(try MacOSImageContract.linuxBootDisk(descriptorAnnotations: nil, manifest: manifest).digest == disk.digest)
+        #expect(throws: MacOSImageContractError.invalidLinuxBootDisk) {
+            try MacOSImageContract.linuxBootDisk(descriptorAnnotations: role, manifest: workloadManifest())
+        }
+        #expect(throws: MacOSImageContractError.invalidLinuxBootDisk) {
+            try MacOSImageContract.linuxBootDisk(descriptorAnnotations: role, manifest: .init(config: manifest.config, layers: [disk, disk]))
+        }
+        #expect(throws: MacOSImageContractError.sandboxImageRequired) {
+            try MacOSImageContract.linuxBootDisk(descriptorAnnotations: nil, manifest: .init(config: manifest.config, layers: [disk]))
+        }
+    }
+
+    @Test
     func sandboxAndWorkloadAnnotationsUseExpectedKeys() {
         let sandboxAnnotations = MacOSImageContract.annotations(for: .sandbox)
         let workloadAnnotations = MacOSImageContract.annotations(for: .workload)

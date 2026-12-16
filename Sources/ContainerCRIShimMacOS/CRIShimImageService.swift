@@ -28,6 +28,7 @@ public struct CRIShimImageRecord: Equatable, Sendable {
     public var size: UInt64
     public var annotations: [String: String]
     public var pinned: Bool
+    var bootOS: ContainerConfiguration.MacOSGuestOptions.BootOS = .darwin
     var nativeASIFParentCount: Int?
 
     public init(
@@ -225,10 +226,12 @@ extension CRIShimImageRecord {
 
     static func resolve(image: ContainerAPIClient.ClientImage) async throws -> CRIShimImageRecord {
         var record = CRIShimImageRecord(image: image)
-        let details = try await image.resolvedDetails(for: Platform(arch: "arm64", os: "darwin"))
+        let index = try await image.index()
+        record.bootOS = MacOSImageContract.sandboxBootOS(in: index) ?? .darwin
+        let details = try await image.resolvedDetails(for: Platform(arch: "arm64", os: record.bootOS.rawValue), in: index)
         record.size = UInt64(max(0, details.size))
         record.annotations = details.annotations
-        if let manifest = details.manifest,
+        if record.bootOS == .darwin, let manifest = details.manifest,
             manifest.annotations?[MacOSDiskChain.versionAnnotation] != nil,
             case .derived(_, _, let chain) = try MacOSImageLayers(manifest: manifest)
         {
@@ -303,7 +306,7 @@ func validateCRIShimImage(
 
     do {
         guard let role = try MacOSImageContract.role(descriptorAnnotations: image.annotations) else {
-            if expectedRole == .sandbox {
+            if expectedRole == .sandbox && image.bootOS == .darwin {
                 return
             }
             throw MacOSImageContractError.missingRoleAnnotation

@@ -85,6 +85,14 @@ public actor SnapshotStore {
             guard let platform = desc.platform else {
                 throw ContainerizationError(.internalError, message: "missing platform for descriptor \(desc.digest)")
             }
+            if platform.os == "linux", platform.architecture == "arm64" {
+                let manifest: Manifest = try await image.getContent(digest: desc.digest).decode()
+                if manifest.layers.contains(where: { $0.mediaType == MacOSImageContract.linuxBootDiskMediaType }) {
+                    _ = try MacOSImageContract.linuxBootDisk(descriptorAnnotations: desc.annotations, manifest: manifest)
+                    // The VM runtime clones the boot disk directly from the content store.
+                    continue
+                }
+            }
             guard let unpacker = try await self.unpackStrategy(image, platform) else {
                 self.log?.warning("no unpacker configured, skipping unpack for \(image.reference) for platform \(platform.description)")
                 continue

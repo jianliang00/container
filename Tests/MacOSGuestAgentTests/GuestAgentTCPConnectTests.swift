@@ -25,6 +25,17 @@ import Testing
 @Suite(.serialized)
 struct GuestAgentTCPConnectTests {
     @Test
+    func localSocketChecksTheAgentUser() throws {
+        var pair: [Int32] = [-1, -1]
+        guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw POSIXError.fromErrno() }
+        defer { pair.forEach { closeTestFD($0) } }
+
+        #expect(guestAgentLocalPeerMatches(fd: pair[0], uid: geteuid()))
+        #expect(!guestAgentLocalPeerMatches(fd: pair[0], uid: geteuid() == 0 ? 1 : 0))
+        #expect(!guestAgentLocalPeerMatches(fd: -1, uid: geteuid()))
+    }
+
+    @Test
     func releaseCapabilitiesAreStableAndSerializable() throws {
         let expected = [
             "tcpConnectV1",

@@ -26,6 +26,26 @@ import Virtualization
 @testable import container_runtime_macos_sidecar
 
 struct ActiveMachineIdentityTests {
+    @Test
+    func linuxEFIBootKeepsPerSandboxIdentityAcrossStarts() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var identifiers = [Data]()
+        for name in ["first", "second"] {
+            let directory = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let identity = try MacOSActiveMachineIdentity(runtimeRootURL: directory)
+            let (platform, loader) = try identity.prepareLinuxEFI()
+            let (restored, reused) = try identity.prepareLinuxEFI()
+            let path = try #require(loader.variableStore?.url)
+            #expect(path == reused.variableStore?.url)
+            #expect(FileManager.default.fileExists(atPath: path.path))
+            #expect(platform.machineIdentifier.dataRepresentation == restored.machineIdentifier.dataRepresentation)
+            identifiers.append(platform.machineIdentifier.dataRepresentation)
+        }
+        #expect(identifiers[0] != identifiers[1])
+    }
+
     @Test(arguments: ["hostIdentifier", "hostBuild", "configuration", "cpu", "memory", "stateID", "pair"])
     func restorePreflightRejectsIncompatibilityWithoutChangingActiveFiles(kind: String) async throws {
         let fixture = try await Fixture.make()

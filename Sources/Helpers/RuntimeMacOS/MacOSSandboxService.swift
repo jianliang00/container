@@ -2783,21 +2783,45 @@ extension MacOSSandboxService {
         }
 
         let runtimeConfig = try RuntimeConfiguration.readRuntimeConfiguration(from: root)
-        guard let config = runtimeConfig.containerConfiguration else {
+        guard var config = runtimeConfig.containerConfiguration else {
             throw ContainerizationError(.invalidState, message: "runtime configuration missing container configuration")
         }
-
-        let configData = try JSONEncoder().encode(config)
-        try configData.write(to: configPath())
-        if let options = runtimeConfig.options {
-            try JSONEncoder().encode(options).write(to: optionsPath())
+        // The API service may have serialized the request with an older version of
+        // ContainerConfiguration. Select the boot loader from the immutable image here.
+        if config.macosGuest != nil, let blob: Content = try await contentStore.get(digest: config.image.digest) {
+            let index: Index = try blob.decode()
+            config.macosGuest?.bootOS = MacOSImageContract.sandboxBootOS(in: index) ?? .darwin
         }
-
+        if let options = runtimeConfig.options {
+            try JSONEncoder().encode(options).write(to: optionsPath(), options: .atomic)
+        }
+        try JSONEncoder().encode(config).write(to: configPath(), options: .atomic)
         try await ensureTemplateArtifacts(for: config, progressUpdate: progressUpdate)
         return config
     }
 
     private func ensureTemplateArtifacts(for config: ContainerConfiguration, progressUpdate: ProgressUpdateHandler? = nil) async throws {
+        if config.macosGuest?.bootOS == .linux {
+            guard config.macosGuest?.machineState == nil, config.macosGuest?.blockDevices.isEmpty == true else {
+                throw ContainerizationError(.unsupported, message: "linux EFI environments require a private boot disk")
+            }
+            let destination = diskImagePath()
+            if FileManager.default.fileExists(atPath: destination.path) { return }
+            let image = try await resolveSandboxImage(containerConfig: config)
+            let disk = try MacOSImageContract.linuxBootDisk(descriptorAnnotations: image.manifestDescriptor.annotations, manifest: image.manifest)
+            guard let blob: Content = try await contentStore.get(digest: disk.digest) else {
+                throw ContainerizationError(.notFound, message: "missing Linux EFI boot disk \(disk.digest)")
+            }
+            // Publish only a complete writable clone. A failed copy must not become the next boot disk.
+            let staging = root.appendingPathComponent(".efi-disk-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: staging) }
+            try FilesystemClone.cloneOrCopyItem(at: blob.path, to: staging)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staging.path)
+            try FileManager.default.moveItem(at: staging, to: destination)
+            sandboxImageConfig = image.imageConfig
+            sandboxImageConfigResolved = true
+            return
+        }
         if let state = config.macosGuest?.machineState, let digest = state.diskBundleDigest {
             let devices = config.macosGuest?.blockDevices ?? []
             let native = devices.first?.kind.isNativeASIF == true
@@ -2908,18 +2932,21 @@ extension MacOSSandboxService {
             throw ContainerizationError(.notFound, message: "missing index blob \(containerConfig.image.digest)")
         }
         let index: Index = try indexContent.decode()
-        guard let manifestDescriptor = index.manifests.first(where: { $0.platform == containerConfig.platform }) else {
-            throw ContainerizationError(.notFound, message: "no manifest for platform \(containerConfig.platform)")
+        let bootOS = containerConfig.macosGuest?.bootOS ?? .darwin
+        let platform = ContainerizationOCI.Platform(arch: "arm64", os: bootOS.rawValue)
+        guard let manifestDescriptor = index.manifests.first(where: { $0.platform?.os == platform.os && $0.platform == platform }) else {
+            throw ContainerizationError(.notFound, message: "no manifest for platform \(platform)")
         }
         guard let manifestContent: Content = try await contentStore.get(digest: manifestDescriptor.digest) else {
             throw ContainerizationError(.notFound, message: "missing manifest blob \(manifestDescriptor.digest)")
         }
         let manifest: Manifest = try manifestContent.decode()
         do {
-            try MacOSImageContract.validateSandboxImage(
-                descriptorAnnotations: manifestDescriptor.annotations,
-                manifest: manifest
-            )
+            if bootOS == .darwin {
+                try MacOSImageContract.validateSandboxImage(descriptorAnnotations: manifestDescriptor.annotations, manifest: manifest)
+            } else {
+                _ = try MacOSImageContract.linuxBootDisk(descriptorAnnotations: manifestDescriptor.annotations, manifest: manifest)
+            }
         } catch {
             throw ContainerizationError(
                 .invalidArgument,
@@ -2930,6 +2957,9 @@ extension MacOSSandboxService {
             throw ContainerizationError(.notFound, message: "missing sandbox image config blob \(manifest.config.digest)")
         }
         let imageConfig: ContainerizationOCI.Image = try configContent.decode()
+        if bootOS == .linux, imageConfig.os != "linux" || imageConfig.architecture != "arm64" {
+            throw ContainerizationError(.invalidArgument, message: "Linux EFI image config must specify linux/arm64")
+        }
         return ResolvedSandboxImage(
             manifestDescriptor: manifestDescriptor,
             manifest: manifest,

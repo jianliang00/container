@@ -14,6 +14,7 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
+import ArgumentParser
 import ContainerResource
 import Containerization
 import ContainerizationOCI
@@ -24,6 +25,38 @@ import Testing
 
 @Suite(.serialized)
 struct MacOSImagePackagerTests {
+    @Test
+    func vmPackageRoutesLinuxEFIAndKeepsNativeCommand() throws {
+        let paths = ["--input", "disk.img", "--output", "layout", "--reference", "local/test:efi"]
+        let vm = try #require(try Application.parseAsRoot(["vm", "package", "--linux-efi"] + paths) as? Application.VMPackage)
+        #expect(vm.linuxEfi)
+        #expect(vm.options.reference == "local/test:efi")
+        let native = try #require(try Application.parseAsRoot(["vm", "package"] + paths) as? Application.VMPackage)
+        #expect(!native.linuxEfi)
+        #expect(try Application.parseAsRoot(["macos", "package"] + paths) is Application.MacOSPackage)
+        #expect(throws: (any Error).self) {
+            try Application.parseAsRoot(["macos", "package", "--linux-efi"] + paths)
+        }
+    }
+
+    @Test
+    func vmPackageRejectsInvalidInputsBeforeWriting() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = root.appendingPathComponent("cloud.img")
+        let output = root.appendingPathComponent("layout")
+        let args = ["--linux-efi", "--input", disk.path, "--output", output.path]
+        let missing = try Application.VMPackage.parse(args)
+        await #expect(throws: ValidationError.self) { try await missing.run() }
+        for data in [Data(), Data([0x1]), Data([0x51, 0x46, 0x49, 0xfb]) + Data(count: 508)] {
+            try data.write(to: disk)
+            #expect(throws: ValidationError.self) {
+                try VMImagePackager.packageLinuxEFI(disk: disk, output: output, reference: "local/test:efi")
+            }
+            #expect(!FileManager.default.fileExists(atPath: output.path))
+        }
+    }
+
     @Test
     func linuxEFIRoundTripReusesSparseChunksAndRejectsCorruption() async throws {
         let root = try makeTemporaryDirectory()
@@ -36,9 +69,9 @@ struct MacOSImagePackagerTests {
         let tail = Data("end".utf8)
         try createSparseDisk(at: disk, logicalSize: size, writes: [(size - 3, tail)])
         let reference = "local/efi:test"
-        let digest = try MacOSImagePackager.packageLinuxEFI(disk: disk, output: output, reference: reference)
+        let digest = try VMImagePackager.packageLinuxEFI(disk: disk, output: output, reference: reference)
         #expect(throws: CocoaError.self) {
-            try MacOSImagePackager.packageLinuxEFI(disk: disk, output: output, reference: reference)
+            try VMImagePackager.packageLinuxEFI(disk: disk, output: output, reference: reference)
         }
         let tag = try JSONDecoder().decode(Index.self, from: Data(contentsOf: output.appendingPathComponent("index.json")))
         #expect(tag.manifests.first?.digest == digest)

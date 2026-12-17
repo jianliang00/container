@@ -16,7 +16,6 @@
 
 import ArgumentParser
 import ContainerAPIClient
-import Foundation
 
 extension Application {
     public struct MacOSPackage: AsyncLoggableCommand {
@@ -24,50 +23,14 @@ extension Application {
 
         public static let configuration = CommandConfiguration(
             commandName: "package",
-            abstract: "Package a macOS image directory or Linux EFI disk as an OCI image"
+            abstract: "Package a native macOS image directory as an OCI layout tar"
         )
 
-        @Option(
-            name: .shortAndLong,
-            help: "macOS image directory or stopped raw disk with --linux-efi",
-            completion: .directory,
-            transform: { str in
-                URL(fileURLWithPath: str, relativeTo: .currentDirectory()).absoluteURL
-            }
-        )
-        var input: URL
-
-        @Option(
-            name: .shortAndLong,
-            help: "Output OCI layout tar path, or a new directory with --linux-efi",
-            completion: .file(),
-            transform: { str in
-                URL(fileURLWithPath: str, relativeTo: .currentDirectory()).absoluteURL
-            }
-        )
-        var output: URL
-
-        @Option(name: .long, help: "Optional OCI ref name annotation for index.json")
-        var reference: String?
-
-        @Flag(name: .long, help: "Package a raw Linux EFI sandbox disk into a chunked OCI layout directory")
-        var linuxEfi = false
-
-        @OptionGroup
-        public var logOptions: Flags.Logging
+        @OptionGroup var options: VMPackageOptions
+        @OptionGroup public var logOptions: Flags.Logging
 
         public func run() async throws {
-            if linuxEfi {
-                guard let reference, !reference.isEmpty else { throw ValidationError("--linux-efi requires --reference") }
-                print(try MacOSImagePackager.packageLinuxEFI(disk: input, output: output, reference: reference))
-                return
-            }
-            try MacOSImagePackager.package(
-                imageDirectory: input,
-                outputTar: output,
-                reference: reference
-            )
-            print(output.path)
+            try options.packageMacOS()
         }
     }
 }

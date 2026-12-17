@@ -66,7 +66,14 @@ public struct MacOSDiskChain: Sendable {
 
     /// Bind the existing RAW rebuild recipe to the OCI chunk order before allocating disk space.
     public func validate(layout: DiskLayout) throws {
-        guard layout.version == 1, layout.logicalSize == logicalSize,
+        try Self.validate(layout: layout, chunks: chunks, expectedSize: logicalSize)
+    }
+
+    private static func validate(layout: DiskLayout, chunks: [Descriptor], expectedSize: Int64?) throws {
+        if let expectedSize, expectedSize != layout.logicalSize { throw MacOSImageFormatError.invalidDiskChain("base size mismatch") }
+        let logicalSize = layout.logicalSize
+        guard layout.version == 1, logicalSize > 0, logicalSize <= maximumLogicalSize, logicalSize % 512 == 0,
+            layout.compression.type == "zstd", layout.tar.format == "pax", layout.tar.sparse,
             layout.chunkSize == DiskLayout.defaultChunkSize,
             layout.chunkCount == chunks.count, layout.chunks.count == chunks.count,
             Int((logicalSize + layout.chunkSize - 1) / layout.chunkSize) == chunks.count
@@ -103,14 +110,26 @@ public struct MacOSDiskChain: Sendable {
             }
             return content.path
         }
-        let source = try await Self.verifiedContent(base, in: store)
+        return try await Self.rebuildDisk(
+            base: base, chunks: chunks, cacheKey: base.digest, expectedSize: logicalSize, requireCompletedCache: requireCompletedCache,
+            content: { try await store.get(digest: $0) })
+    }
+
+    // Both EFI and derived macOS disks use the same ordered, content-addressed layout.
+    static func rebuildDisk(
+        base: Descriptor, chunks: [Descriptor], cacheKey: String, expectedSize: Int64? = nil,
+        cacheDirectory: URL = MacOSGuestCache.rebuildCacheDirectory(),
+        requireCompletedCache: Bool = true, content: @Sendable (String) async throws -> (any Content)?
+    ) async throws -> URL {
+        guard isDigest(cacheKey) else { throw MacOSImageFormatError.invalidDiskChain("invalid rebuild cache key") }
+        let source = try verifiedContent(base, content: await content(base.digest))
         let layout: DiskLayout = try source.decode()
-        try validate(layout: layout)
-        let url = MacOSDiskRebuilder.rebuildCachePath(cacheDir: MacOSGuestCache.rebuildCacheDirectory(), manifestDigest: base.digest)
-        if !MacOSDiskRebuilder.cacheExists(at: url, expectedSize: logicalSize, requireCompletedCache: requireCompletedCache) {
+        try validate(layout: layout, chunks: chunks, expectedSize: expectedSize)
+        let url = MacOSDiskRebuilder.rebuildCachePath(cacheDir: cacheDirectory, manifestDigest: cacheKey)
+        if !MacOSDiskRebuilder.cacheExists(at: url, expectedSize: layout.logicalSize, requireCompletedCache: requireCompletedCache) {
             var paths = [String: URL]()
             for chunk in chunks where paths[chunk.digest] == nil {
-                paths[chunk.digest] = try await Self.verifiedContent(chunk, in: store).path
+                paths[chunk.digest] = try verifiedContent(chunk, content: await content(chunk.digest)).path
             }
             try MacOSDiskRebuilder.rebuild(layout: layout, chunkBlobPaths: paths, outputPath: url, requireCompletedCache: requireCompletedCache)
         }
@@ -118,14 +137,18 @@ public struct MacOSDiskChain: Sendable {
     }
 
     public static func verifiedContent(_ descriptor: Descriptor, in store: any ContentStore) async throws -> any Content {
-        guard Self.isBlob(descriptor), let content: Content = try await store.get(digest: descriptor.digest),
+        try verifiedContent(descriptor, content: await store.get(digest: descriptor.digest))
+    }
+
+    private static func verifiedContent(_ descriptor: Descriptor, content: (any Content)?) throws -> any Content {
+        guard Self.isBlob(descriptor), let content,
             try content.size() == UInt64(descriptor.size),
             try "sha256:" + content.digest().map({ String(format: "%02x", $0) }).joined() == descriptor.digest
         else { throw MacOSImageFormatError.invalidDiskChain("invalid content for \(descriptor.digest)") }
         return content
     }
 
-    private static func isBlob(_ descriptor: Descriptor) -> Bool {
+    static func isBlob(_ descriptor: Descriptor) -> Bool {
         descriptor.size > 0 && isDigest(descriptor.digest)
     }
 

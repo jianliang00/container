@@ -158,59 +158,62 @@ enum MacOSImagePackager {
         try createTar(fromLayout: layout, outputTar: outputTar, progress: progress)
     }
 
-    private static func createLayoutDirectory(
-        from image: ImagePaths,
-        reference: String?,
-        role: MacOSImageRole,
-        imageConfig: ContainerizationOCI.Image?,
-        parentDiskSource: MacOSChunkedDiskSource?,
-        temporaryRootDirectory: URL?,
-        progress: ProgressHandler?
-    ) throws -> LayoutDirectoryResult {
-        let layoutStartedAt = Date()
+    /// Write an EFI sandbox as an OCI layout ready for distribution. Preserve the
+    /// linux/arm64 index and role independently of the shared disk representation.
+    static func packageLinuxEFI(disk: URL, output: URL, reference: String, progress: ProgressHandler? = nil) throws -> String {
         let fm = FileManager.default
-        let layoutRoot = temporaryRootDirectory ?? fm.temporaryDirectory
-        let layoutDir = layoutRoot.appendingPathComponent("macos-oci-layout-\(UUID().uuidString)")
-        var shouldRemoveLayoutDirectory = true
-        defer {
-            if shouldRemoveLayoutDirectory {
-                try? fm.removeItem(at: layoutDir)
-            }
-        }
-        let blobsDir = layoutDir.appendingPathComponent("blobs/sha256")
-        try fm.createDirectory(at: blobsDir, withIntermediateDirectories: true)
+        let size = try MacOSDiskChunker.logicalFileSize(disk)
+        guard size > 0, size % 512 == 0, size <= MacOSDiskChain.maximumLogicalSize,
+            try disk.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
+        else { throw MacOSImageContractError.invalidLinuxBootDisk }
 
-        // Use fixed timestamp for deterministic config digest
-        let configValue =
-            imageConfig
-            ?? ContainerizationOCI.Image(
-                created: "1970-01-01T00:00:00Z",
-                architecture: "arm64",
-                os: "darwin",
-                config: nil,
-                rootfs: .init(type: "layers", diffIDs: [])
-            )
-        let configData = try JSONEncoder().encode(configValue)
-        let config = try writeJSONBlob(configData, blobsDir: blobsDir, mediaType: "application/vnd.oci.image.config.v1+json")
+        let staging = output.deletingLastPathComponent().appendingPathComponent(".efi-layout-\(UUID().uuidString)")
+        guard !fm.fileExists(atPath: output.path) else { throw CocoaError(.fileWriteFileExists) }
+        let blobs = staging.appendingPathComponent("blobs/sha256")
+        try fm.createDirectory(at: blobs, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
+        let (layers, _) = try chunkedDiskLayers(disk: disk, blobsDir: blobs, parentDiskSource: nil, progress: progress)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let config = ContainerizationOCI.Image(
+            architecture: "arm64", os: "linux", config: .init(workingDir: "/"), rootfs: .init(type: "layers", diffIDs: []))
+        let role = MacOSImageContract.annotations(for: .sandbox)
+        let manifest = OCIManifest(
+            schemaVersion: 2, mediaType: MediaTypes.imageManifest,
+            config: try writeJSONBlob(encoder.encode(config), blobsDir: blobs, mediaType: MediaTypes.imageConfig),
+            layers: layers, annotations: role)
+        let descriptor = try writeJSONBlob(encoder.encode(manifest), blobsDir: blobs, mediaType: manifest.mediaType)
+        let index = OCIIndex(
+            schemaVersion: 2, mediaType: MediaTypes.index,
+            manifests: [
+                .init(
+                    mediaType: descriptor.mediaType, digest: descriptor.digest, size: descriptor.size,
+                    platform: .init(architecture: "arm64", os: "linux"), annotations: role)
+            ])
+        let root = try writeJSONBlob(encoder.encode(index), blobsDir: blobs, mediaType: MediaTypes.index)
+        let tagged = OCIIndex(
+            schemaVersion: 2, mediaType: MediaTypes.index,
+            manifests: [
+                .init(
+                    mediaType: root.mediaType, digest: root.digest, size: root.size,
+                    platform: nil, annotations: ["org.opencontainers.image.ref.name": reference])
+            ])
+        try Data(#"{"imageLayoutVersion":"1.0.0"}"#.utf8).write(to: staging.appendingPathComponent("oci-layout"))
+        try encoder.encode(tagged).write(to: staging.appendingPathComponent("index.json"))
+        try fm.moveItem(at: staging, to: output)
+        return root.digest
+    }
 
-        let hardware = try addFileBlob(
-            source: image.hardwareModel,
-            blobsDir: blobsDir,
-            mediaType: MacOSImageOCIMediaTypes.hardwareModel
-        )
-        let auxiliary = try addFileBlob(
-            source: image.auxiliaryStorage,
-            blobsDir: blobsDir,
-            mediaType: MacOSImageOCIMediaTypes.auxiliaryStorage
-        )
-
+    private static func chunkedDiskLayers(
+        disk: URL, blobsDir: URL, parentDiskSource: MacOSChunkedDiskSource?, progress: ProgressHandler?
+    ) throws -> ([OCIDescriptor], [ChunkResult]) {
         // v1 chunked disk format
-        let logicalSize = try MacOSDiskChunker.logicalFileSize(image.diskImage)
+        let logicalSize = try MacOSDiskChunker.logicalFileSize(disk)
         let chunkingStartedAt = Date()
         let expectedChunkCount = Int((logicalSize + DiskLayout.defaultChunkSize - 1) / DiskLayout.defaultChunkSize)
         progress?("Chunking macOS disk image (\(expectedChunkCount) chunk(s))")
         let chunkResults = try MacOSDiskChunker.chunkDiskImage(
-            diskImage: image.diskImage,
+            diskImage: disk,
             blobsDir: blobsDir,
             parentDiskSource: parentDiskSource,
             progress: { update in
@@ -274,9 +277,59 @@ enum MacOSImagePackager {
             )
         }
 
-        // Layers order: hardwareModel, auxiliaryStorage, diskLayout, diskChunks[0..N-1]
-        var layers: [OCIDescriptor] = [hardware, auxiliary, diskLayoutDescriptor]
-        layers.append(contentsOf: chunkDescriptors)
+        return ([diskLayoutDescriptor] + chunkDescriptors, chunkResults)
+    }
+
+    private static func createLayoutDirectory(
+        from image: ImagePaths,
+        reference: String?,
+        role: MacOSImageRole,
+        imageConfig: ContainerizationOCI.Image?,
+        parentDiskSource: MacOSChunkedDiskSource?,
+        temporaryRootDirectory: URL?,
+        progress: ProgressHandler?
+    ) throws -> LayoutDirectoryResult {
+        let layoutStartedAt = Date()
+        let fm = FileManager.default
+        let layoutRoot = temporaryRootDirectory ?? fm.temporaryDirectory
+        let layoutDir = layoutRoot.appendingPathComponent("macos-oci-layout-\(UUID().uuidString)")
+        var shouldRemoveLayoutDirectory = true
+        defer {
+            if shouldRemoveLayoutDirectory {
+                try? fm.removeItem(at: layoutDir)
+            }
+        }
+        let blobsDir = layoutDir.appendingPathComponent("blobs/sha256")
+        try fm.createDirectory(at: blobsDir, withIntermediateDirectories: true)
+
+        // Use fixed timestamp for deterministic config digest
+        let configValue =
+            imageConfig
+            ?? ContainerizationOCI.Image(
+                created: "1970-01-01T00:00:00Z",
+                architecture: "arm64",
+                os: "darwin",
+                config: nil,
+                rootfs: .init(type: "layers", diffIDs: [])
+            )
+        let configData = try JSONEncoder().encode(configValue)
+        let config = try writeJSONBlob(configData, blobsDir: blobsDir, mediaType: "application/vnd.oci.image.config.v1+json")
+
+        let hardware = try addFileBlob(
+            source: image.hardwareModel,
+            blobsDir: blobsDir,
+            mediaType: MacOSImageOCIMediaTypes.hardwareModel
+        )
+        let auxiliary = try addFileBlob(
+            source: image.auxiliaryStorage,
+            blobsDir: blobsDir,
+            mediaType: MacOSImageOCIMediaTypes.auxiliaryStorage
+        )
+
+        let (diskLayers, chunkResults) = try chunkedDiskLayers(
+            disk: image.diskImage, blobsDir: blobsDir, parentDiskSource: parentDiskSource, progress: progress
+        )
+        let layers = [hardware, auxiliary] + diskLayers
 
         let roleAnnotations = MacOSImageContract.annotations(for: role)
 

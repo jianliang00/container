@@ -2819,14 +2819,14 @@ extension MacOSSandboxService {
             let destination = diskImagePath()
             if FileManager.default.fileExists(atPath: destination.path) { return }
             let image = try await resolveSandboxImage(containerConfig: config)
-            let disk = try MacOSImageContract.linuxBootDisk(descriptorAnnotations: image.manifestDescriptor.annotations, manifest: image.manifest)
-            guard let blob: Content = try await contentStore.get(digest: disk.digest) else {
-                throw ContainerizationError(.notFound, message: "missing Linux EFI boot disk \(disk.digest)")
+            let disk = try MacOSImageContract.LinuxEFIDisk(descriptorAnnotations: image.manifestDescriptor.annotations, manifest: image.manifest)
+            let source = try await disk.resolve(manifestDigest: image.manifestDescriptor.digest) { [contentStore] digest in
+                try await contentStore.get(digest: digest)
             }
             // Publish only a complete writable clone. A failed copy must not become the next boot disk.
             let staging = root.appendingPathComponent(".efi-disk-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: staging) }
-            try FilesystemClone.cloneOrCopyItem(at: blob.path, to: staging)
+            try FilesystemClone.cloneOrCopyItem(at: source, to: staging)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staging.path)
             try FileManager.default.moveItem(at: staging, to: destination)
             sandboxImageConfig = image.imageConfig
@@ -2956,7 +2956,7 @@ extension MacOSSandboxService {
             if bootOS == .darwin {
                 try MacOSImageContract.validateSandboxImage(descriptorAnnotations: manifestDescriptor.annotations, manifest: manifest)
             } else {
-                _ = try MacOSImageContract.linuxBootDisk(descriptorAnnotations: manifestDescriptor.annotations, manifest: manifest)
+                _ = try MacOSImageContract.LinuxEFIDisk(descriptorAnnotations: manifestDescriptor.annotations, manifest: manifest)
             }
         } catch {
             throw ContainerizationError(

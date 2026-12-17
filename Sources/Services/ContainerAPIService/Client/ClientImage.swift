@@ -25,10 +25,36 @@ import ContainerizationOCI
 import Foundation
 import TerminalProgress
 
+/// Scoped to one image manager and its content store. Only immutable OCI metadata
+/// paths are reusable. Reopen on every read so a collected file forces a new lookup.
+package actor ImageMetadataPaths {
+    private let paths = NSCache<NSString, NSURL>()
+
+    package init() {
+        paths.countLimit = 512
+    }
+
+    func content(for digest: String, in store: ContentStore) async throws -> Content? {
+        let key = digest as NSString
+        if let path = paths.object(forKey: key) {
+            if let content = try? LocalContent(path: path as URL) {
+                return content
+            }
+            paths.removeObject(forKey: key)
+        }
+        let content: Content? = try await store.get(digest: digest)
+        if let content {
+            paths.setObject(content.path as NSURL, forKey: key)
+        }
+        return content
+    }
+}
+
 // MARK: ClientImage structure
 
 public struct ClientImage: Sendable {
     private let contentStore: ContentStore
+    package var metadataPaths: ImageMetadataPaths?
     public let description: ImageDescription
 
     public var digest: String { description.digest }
@@ -44,9 +70,16 @@ public struct ClientImage: Sendable {
         self.contentStore = contentStore
     }
 
+    private func metadata(digest: String) async throws -> Content? {
+        if let metadataPaths {
+            return try await metadataPaths.content(for: digest, in: contentStore)
+        }
+        return try await contentStore.get(digest: digest)
+    }
+
     /// Returns the underlying OCI index for the image.
     public func index() async throws -> Index {
-        guard let content: Content = try await contentStore.get(digest: description.digest) else {
+        guard let content = try await metadata(digest: description.digest) else {
             throw ContainerizationError(.notFound, message: "content with digest \(description.digest)")
         }
         return try content.decode()
@@ -58,7 +91,7 @@ public struct ClientImage: Sendable {
     }
 
     private func manifest(for desc: Descriptor) async throws -> Manifest {
-        guard let content: Content = try await contentStore.get(digest: desc.digest) else {
+        guard let content = try await metadata(digest: desc.digest) else {
             throw ContainerizationError(.notFound, message: "content with digest \(desc.digest)")
         }
         return try content.decode()

@@ -118,7 +118,7 @@ public struct ContainerKitCRIShimReadinessChecker: CRIShimReadinessChecking {
         info: inout [String: String]
     ) async -> CRIShimRuntimeConditionSnapshot {
         if let podNetwork = config.podNetwork, podNetwork.enabled == true {
-            return await podNetworkReadiness(config: podNetwork, info: &info)
+            return await podNetworkReadiness(config: podNetwork, info: &info, listNetworks: kit.listNetworks)
         }
 
         if !config.requiresCNI && config.defaults?.networkBackend?.trimmed == "virtualizationNAT" {
@@ -175,9 +175,10 @@ public struct ContainerKitCRIShimReadinessChecker: CRIShimReadinessChecking {
         }
     }
 
-    private func podNetworkReadiness(
+    func podNetworkReadiness(
         config: PodNetworkConfig,
-        info: inout [String: String]
+        info: inout [String: String],
+        listNetworks: () async throws -> [NetworkState]
     ) async -> CRIShimRuntimeConditionSnapshot {
         guard let runtimeStatePath = config.runtimeStatePath?.trimmed,
             !runtimeStatePath.isEmpty,
@@ -206,6 +207,17 @@ public struct ContainerKitCRIShimReadinessChecker: CRIShimReadinessChecking {
             )
         }
 
+        let networks: [NetworkState]
+        do {
+            networks = try await listNetworks()
+        } catch {
+            return podNetworkFailure(
+                reason: "PodNetworkHealthCheckFailed",
+                message: "dedicated pod network health could not be inspected"
+            )
+        }
+
+        // Flannel can renew or withdraw the lease while the XPC request is in flight.
         let readyState: PodNetworkReadyState
         do {
             guard let state = try await podNetworkStateStore.loadReadyState(path: readyStatePath) else {
@@ -222,27 +234,19 @@ public struct ContainerKitCRIShimReadinessChecker: CRIShimReadinessChecking {
             )
         }
 
-        do {
-            let networks = try await kit.listNetworks()
-            let condition = evaluatePodNetworkReadiness(
-                config: config,
-                runtimeState: runtimeState,
-                readyState: readyState,
-                networks: networks
-            )
-            if condition.status {
-                info["network"] = jsonString([
-                    "backend": "hostOnly",
-                    "state": "ready",
-                ])
-            }
-            return condition
-        } catch {
-            return podNetworkFailure(
-                reason: "PodNetworkHealthCheckFailed",
-                message: "dedicated pod network health could not be inspected"
-            )
+        let condition = evaluatePodNetworkReadiness(
+            config: config,
+            runtimeState: runtimeState,
+            readyState: readyState,
+            networks: networks
+        )
+        if condition.status {
+            info["network"] = jsonString([
+                "backend": "hostOnly",
+                "state": "ready",
+            ])
         }
+        return condition
     }
 }
 

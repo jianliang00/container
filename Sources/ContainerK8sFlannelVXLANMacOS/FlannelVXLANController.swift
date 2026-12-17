@@ -245,9 +245,14 @@ public actor FlannelVXLANController {
             fputs("container-flannel-vxlan-macos: \(error)\n", stderr)
         }
     ) async throws -> Never {
+        let clock = ContinuousClock()
+        let period = Duration.seconds(config.syncPeriodSeconds)
         var generation = 1
         while true {
             try Task.checkCancellation()
+            // Count successful reconciliation time toward the period so it doesn't consume
+            // another full period of the ready lease. Never run two reconciliations at once.
+            var nextSync = clock.now.advanced(by: period)
             do {
                 let result = try await runOnce()
                 onResult(generation, result)
@@ -257,8 +262,9 @@ public actor FlannelVXLANController {
             } catch {
                 onFailure(generation, error)
                 onError(error)
+                nextSync = clock.now.advanced(by: period)
             }
-            try await Task.sleep(for: .seconds(config.syncPeriodSeconds))
+            try await clock.sleep(until: nextSync)
         }
     }
 

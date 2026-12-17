@@ -24,14 +24,13 @@ public enum ClientHealthCheck {
 }
 
 extension ClientHealthCheck {
-    private static func newClient() -> XPCClient {
-        XPCClient(service: serviceIdentifier)
-    }
+    // A delayed reply callback can lose the readiness deadline even after the server has replied.
+    static let replyQueue = DispatchQueue(label: "com.apple.container.health.reply", qos: .userInitiated)
 
     public static func ping(timeout: Duration? = XPCClient.xpcRegistrationTimeout) async throws -> SystemHealth {
-        let client = Self.newClient()
+        let client = XPCClient(service: serviceIdentifier)
         let request = XPCMessage(route: .ping)
-        let reply = try await client.send(request, responseTimeout: timeout)
+        let reply = try await client.send(request, responseTimeout: timeout, replyQueue: replyQueue)
         guard let appRootValue = reply.string(key: .appRoot), let appRoot = URL(string: appRootValue) else {
             throw ContainerizationError(.internalError, message: "failed to decode appRoot in health check")
         }

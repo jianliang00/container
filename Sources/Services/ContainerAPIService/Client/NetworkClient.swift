@@ -57,11 +57,8 @@ public struct NetworkClient: Sendable {
     }
 
     @discardableResult
-    private func xpcSend(
-        message: XPCMessage,
-        timeout: Duration? = XPCClient.xpcRegistrationTimeout
-    ) async throws -> XPCMessage {
-        try await xpcClient.send(message, responseTimeout: timeout)
+    private func xpcSend(message: XPCMessage) async throws -> XPCMessage {
+        try await xpcClient.send(message, responseTimeout: XPCClient.xpcRegistrationTimeout)
     }
 
     /// Creates a new network with the given configuration.
@@ -96,7 +93,8 @@ public struct NetworkClient: Sendable {
     public func list() async throws -> [NetworkResource] {
         let request = XPCMessage(route: .networkList)
 
-        let response = try await xpcSend(message: request, timeout: .seconds(1))
+        // CRI readiness and Flannel renewals both depend on this read under CPU pressure.
+        let response = try await xpcClient.send(request, responseTimeout: .seconds(2), replyQueue: ClientHealthCheck.replyQueue)
 
         guard let resourceData = response.dataNoCopy(key: .networkResources) else {
             return []

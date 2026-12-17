@@ -340,6 +340,45 @@ struct CRIShimImageServiceTests {
         }
     }
 
+    @Test
+    func listingReusesMetadataPathsButRefreshesAliasesPinsAndCollectedContent() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let platform = Platform(arch: "arm64", os: "darwin")
+        let descriptor = Descriptor(mediaType: MediaTypes.imageManifest, digest: "manifest", size: 200, platform: platform)
+        let config = Descriptor(mediaType: MediaTypes.imageConfig, digest: "config", size: 15)
+        let manifest = Manifest(config: config, layers: [])
+        let path = try Self.writeJSON(manifest, named: "manifest", in: directory)
+        let store = MockContentStore(entries: [
+            "index": try Self.writeJSON(Index(manifests: [descriptor]), named: "index", in: directory),
+            "manifest": path,
+        ])
+        let paths = ImageMetadataPaths()
+        func list(_ name: String) async throws -> [CRIShimImageRecord] {
+            let index = Descriptor(mediaType: MediaTypes.index, digest: "index", size: 20, annotations: ["name": name])
+            let image = ClientImage(description: ImageDescription(reference: name, descriptor: index), contentStore: store)
+            return try await ContainerKitCRIShimImageManager.resolve(
+                [image], matching: nil, protectedReferences: ["protected"], metadataPaths: paths)
+        }
+        let first = try await list("protected")
+        #expect(first.first?.pinned == true)
+        let second = try await list("new")
+        #expect(second.first?.pinned == false)
+        #expect(second.first?.annotations["name"] == "new")
+        #expect(second.first?.size == 215)
+        #expect(await store.reads.count(for: "index") == 1)
+        #expect(await store.reads.count(for: "manifest") == 1)
+
+        try FileManager.default.removeItem(at: path)
+        await #expect(throws: (any Error).self) { try await list("new") }
+        #expect(await store.reads.count(for: "manifest") == 2)
+        _ = try Self.writeJSON(manifest, named: "manifest", in: directory)
+        let restored = try await list("new")
+        #expect(restored.first?.size == 215)
+        #expect(await store.reads.count(for: "manifest") == 3)
+    }
+
     private static func writeJSON<T: Encodable>(
         _ value: T,
         named name: String,

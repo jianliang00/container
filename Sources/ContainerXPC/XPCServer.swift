@@ -39,10 +39,11 @@ public struct XPCServer: Sendable {
 
     let log: Logging.Logger
 
-    public init(identifier: String, routes: [String: RouteHandler], log: Logging.Logger) {
+    /// The listener queue only accepts new connections. Route handlers run in separate tasks.
+    public init(identifier: String, routes: [String: RouteHandler], log: Logging.Logger, listenerQueue: DispatchQueue? = nil) {
         let connection = xpc_connection_create_mach_service(
             identifier,
-            nil,
+            listenerQueue,
             UInt64(XPC_CONNECTION_MACH_SERVICE_LISTENER)
         )
 

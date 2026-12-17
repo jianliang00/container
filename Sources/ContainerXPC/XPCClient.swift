@@ -132,17 +132,19 @@ extension XPCClient {
     }
 
     /// Send the provided message to the service.
+    /// `replyQueue` selects where XPC delivers this reply, independently of connection events.
     /// Set `cancelConnectionOnCancellation` only when this operation owns the
     /// connection: cancelling it closes the transport and cancels server work.
     @discardableResult
     public func send(
         _ message: XPCMessage,
         responseTimeout: Duration? = nil,
-        cancelConnectionOnCancellation: Bool = false
+        cancelConnectionOnCancellation: Bool = false,
+        replyQueue: DispatchQueue? = nil
     ) async throws -> XPCMessage {
         if cancelConnectionOnCancellation {
             return try await Self.withConnectionCancellation(
-                operation: { try await self.send(message, responseTimeout: responseTimeout) },
+                operation: { try await self.send(message, responseTimeout: responseTimeout, replyQueue: replyQueue) },
                 close: { self.close() }
             )
         }
@@ -152,7 +154,7 @@ extension XPCClient {
             service: self.service,
             route: route
         ) { finish in
-            xpc_connection_send_message_with_reply(self.connection, message.underlying, nil) { reply in
+            xpc_connection_send_message_with_reply(self.connection, message.underlying, replyQueue) { reply in
                 do {
                     finish(.success(try self.parseReply(reply)))
                 } catch {

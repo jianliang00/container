@@ -299,6 +299,46 @@ struct CRIShimPodNetworkStateTests {
     }
 
     @Test
+    func readinessUsesTheLeasePublishedWhenNetworkListingCompletes() async throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtimePath = root.appendingPathComponent("runtime.json").path
+        let readyPath = root.appendingPathComponent("ready.json").path
+        var config = podNetworkConfig()
+        config.runtimeStatePath = runtimePath
+        config.readyStatePath = readyPath
+        let checker = ContainerKitCRIShimReadinessChecker()
+        let store = checker.podNetworkStateStore
+        let runtime = try await store.updateRuntimeState(networkName: "kubernetes-pods", podCIDR: "10.42.1.0/24", path: runtimePath)
+        let network = try makeNetwork(mode: .hostOnly, configuredSubnet: "10.42.1.0/24", runningSubnet: "10.42.1.0/24")
+        func publish(expires: Int64) async throws {
+            let lease = PodNetworkReadyState(
+                networkName: "kubernetes-pods", podCIDR: "10.42.1.0/24", runtimeGeneration: runtime.generation,
+                mtu: 1_420, expiresAtUnixSeconds: expires)
+            try await store.writeReadyState(lease, path: readyPath)
+        }
+
+        var info: [String: String] = [:]
+        try await publish(expires: 1)
+        let renewed = await checker.podNetworkReadiness(config: config, info: &info) {
+            try await publish(expires: Int64(Date().timeIntervalSince1970) + 30)
+            return [network]
+        }
+        #expect(renewed.status)
+
+        let failed = await checker.podNetworkReadiness(config: config, info: &info) { throw CancellationError() }
+        #expect(!failed.status)
+        #expect(failed.reason == "PodNetworkHealthCheckFailed")
+
+        let withdrawn = await checker.podNetworkReadiness(config: config, info: &info) {
+            try FileManager.default.removeItem(atPath: readyPath)
+            return [network]
+        }
+        #expect(!withdrawn.status)
+        #expect(withdrawn.reason == "PodNetworkReadyStateMissing")
+    }
+
+    @Test
     func readinessRequiresMatchingHostOnlyNetworkAndReadyState() throws {
         let config = podNetworkConfig()
         let runtimeState = podNetworkRuntimeState()

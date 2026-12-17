@@ -85,6 +85,7 @@ extension CRIShimImageManaging {
 
 public struct ContainerKitCRIShimImageManager: CRIShimImageManaging {
     public var kit: ContainerKit
+    private let metadataPaths = ImageMetadataPaths()
 
     public init(kit: ContainerKit = ContainerKit()) {
         self.kit = kit
@@ -95,10 +96,13 @@ public struct ContainerKitCRIShimImageManager: CRIShimImageManaging {
     }
 
     public func listImages(matching reference: String?, protectedReferences: Set<String>) async throws -> [CRIShimImageRecord] {
-        try await Self.resolve(kit.listImages(), matching: reference, protectedReferences: protectedReferences)
+        try await Self.resolve(kit.listImages(), matching: reference, protectedReferences: protectedReferences, metadataPaths: metadataPaths)
     }
 
-    static func resolve(_ images: [ClientImage], matching reference: String?, protectedReferences: Set<String>) async throws -> [CRIShimImageRecord] {
+    static func resolve(
+        _ images: [ClientImage], matching reference: String?, protectedReferences: Set<String>,
+        metadataPaths: ImageMetadataPaths = ImageMetadataPaths()
+    ) async throws -> [CRIShimImageRecord] {
         // Pin across aliases before narrowing the inventory. Only matching images need OCI content reads.
         let inventory = pinCRIInfrastructureImages(images.map(CRIShimImageRecord.init(image:)), protectedReferences: protectedReferences)
         let indices = inventory.indices.filter { i in
@@ -114,7 +118,9 @@ public struct ContainerKitCRIShimImageManager: CRIShimImageManaging {
                 }
                 try Task.checkCancellation()
                 group.addTask {
-                    var record = try await CRIShimImageRecord.resolve(image: images[i])
+                    var image = images[i]
+                    image.metadataPaths = metadataPaths
+                    var record = try await CRIShimImageRecord.resolve(image: image)
                     record.pinned = inventory[i].pinned
                     return (position, record)
                 }

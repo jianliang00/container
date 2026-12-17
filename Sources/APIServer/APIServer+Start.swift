@@ -94,7 +94,11 @@ extension APIServer {
                         into: [String: XPCServer.RouteHandler](),
                         {
                             $0[$1.key.rawValue] = $1.value
-                        }), log: log)
+                        }),
+                    log: log,
+                    // Each readiness probe opens a new connection before it can send ping.
+                    listenerQueue: DispatchQueue(label: "com.apple.container.apiserver.accept", qos: .userInitiated)
+                )
 
                 await withTaskGroup(of: Result<Void, Error>.self) { group in
                     group.addTask {

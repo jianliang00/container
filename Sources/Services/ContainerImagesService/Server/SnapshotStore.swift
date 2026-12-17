@@ -87,9 +87,14 @@ public actor SnapshotStore {
             }
             if platform.os == "linux", platform.architecture == "arm64" {
                 let manifest: Manifest = try await image.getContent(digest: desc.digest).decode()
-                if manifest.layers.contains(where: { $0.mediaType == MacOSImageContract.linuxBootDiskMediaType }) {
-                    _ = try MacOSImageContract.linuxBootDisk(descriptorAnnotations: desc.annotations, manifest: manifest)
-                    // The VM runtime clones the boot disk directly from the content store.
+                if manifest.layers.contains(where: {
+                    $0.mediaType == MacOSImageContract.linuxBootDiskMediaType || $0.mediaType == MacOSImageOCIMediaTypes.diskLayout
+                }) {
+                    let disk = try MacOSImageContract.LinuxEFIDisk(descriptorAnnotations: desc.annotations, manifest: manifest)
+                    // Warm the same immutable cache used by the runtime before accepting a pull.
+                    if case .chunked = disk {
+                        _ = try await disk.resolve(manifestDigest: desc.digest) { try await image.getContent(digest: $0) }
+                    }
                     continue
                 }
             }

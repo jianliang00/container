@@ -25,6 +25,53 @@ import Testing
 @Suite(.serialized)
 struct MacOSImagePackagerTests {
     @Test
+    func linuxEFIRoundTripReusesSparseChunksAndRejectsCorruption() async throws {
+        let root = try makeTemporaryDirectory()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let disk = root.appendingPathComponent("disk.img")
+        let output = root.appendingPathComponent("sandbox")
+        let cache = root.appendingPathComponent("cache")
+        let size = 2 * DiskLayout.defaultChunkSize + 4096
+        let tail = Data("end".utf8)
+        try createSparseDisk(at: disk, logicalSize: size, writes: [(size - 3, tail)])
+        let reference = "local/efi:test"
+        let digest = try MacOSImagePackager.packageLinuxEFI(disk: disk, output: output, reference: reference)
+        #expect(throws: CocoaError.self) {
+            try MacOSImagePackager.packageLinuxEFI(disk: disk, output: output, reference: reference)
+        }
+        let tag = try JSONDecoder().decode(Index.self, from: Data(contentsOf: output.appendingPathComponent("index.json")))
+        #expect(tag.manifests.first?.digest == digest)
+        #expect(tag.manifests.first?.annotations?["org.opencontainers.image.ref.name"] == reference)
+        let store = try LocalContentStore(path: output)
+        let index: Index = try #require(try await store.get(digest: digest))
+        let descriptor = try #require(index.manifests.first)
+        #expect(descriptor.platform?.os == "linux")
+        let manifest: Manifest = try #require(try await store.get(digest: descriptor.digest))
+        let layers = manifest.layers
+        #expect(layers.count == 4)
+        #expect(layers[1].digest == layers[2].digest)
+        #expect(layers[2].digest != layers[3].digest)
+        let image = try MacOSImageContract.LinuxEFIDisk(descriptorAnnotations: descriptor.annotations, manifest: manifest)
+        let rebuilt = try await image.resolve(manifestDigest: descriptor.digest, cacheDirectory: cache) { try await store.get(digest: $0) }
+        let handle = try FileHandle(forReadingFrom: rebuilt)
+        defer { try? handle.close() }
+        #expect(try handle.seekToEnd() == UInt64(size))
+        try handle.seek(toOffset: UInt64(size - 4))
+        #expect(try handle.read(upToCount: 4) == Data([0]) + tail)
+        let invalid = Manifest(config: manifest.config, layers: [layers[0], layers[3], layers[2], layers[1]], annotations: manifest.annotations)
+        let swapped = try MacOSImageContract.LinuxEFIDisk(descriptorAnnotations: descriptor.annotations, manifest: invalid)
+        await #expect(throws: MacOSImageFormatError.self) {
+            try await swapped.resolve(manifestDigest: descriptor.digest, cacheDirectory: cache) { try await store.get(digest: $0) }
+        }
+        let chunk = output.appendingPathComponent("blobs/sha256/" + String(layers[3].digest.dropFirst(7)))
+        try Data(repeating: 0, count: Int(layers[3].size)).write(to: chunk)
+        await #expect(throws: MacOSImageFormatError.self) {
+            try await image.resolve(manifestDigest: descriptor.digest, cacheDirectory: root.appendingPathComponent("empty")) { try await store.get(digest: $0) }
+        }
+    }
+
+    @Test
     func packageCleansUpTemporaryLayoutDirectoryWhenLayoutCreationFails() throws {
         let tempDirectory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: tempDirectory) }

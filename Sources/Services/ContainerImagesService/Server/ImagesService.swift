@@ -313,12 +313,12 @@ public actor ImagesService {
         }
 
         let images = try await self._list()
-        let liveDarwinManifestDigests = try await self.liveDarwinManifestDigests(for: images)
+        let liveDiskManifestDigests = try await self.liveDiskManifestDigests(for: images)
         let freedSnapshotBytes = try await self.snapshotStore.clean(keepingSnapshotsFor: images)
         let (deleted, freedContentBytes) = try await self.imageStore.cleanUpOrphanedBlobs()
         let freedRebuildCacheBytes = try MacOSGuestCache.pruneOrphanedRebuildCache(
             cacheDir: MacOSGuestCache.rebuildCacheDirectory(),
-            liveManifestDigests: liveDarwinManifestDigests
+            liveManifestDigests: liveDiskManifestDigests
         )
         return (deleted, freedContentBytes + freedSnapshotBytes + freedRebuildCacheBytes)
     }
@@ -528,7 +528,7 @@ extension ImagesService {
 }
 
 extension ImagesService {
-    private func liveDarwinManifestDigests(for images: [Containerization.Image]) async throws -> Set<String> {
+    private func liveDiskManifestDigests(for images: [Containerization.Image]) async throws -> Set<String> {
         var digests = Set<String>()
 
         for image in images {
@@ -540,6 +540,10 @@ extension ImagesService {
                     continue
                 }
 
+                if descriptor.platform?.os == "linux", descriptor.annotations?[MacOSImageContract.roleAnnotation] == MacOSImageRole.sandbox.rawValue {
+                    digests.insert(descriptor.digest)
+                    continue
+                }
                 guard let platform = descriptor.platform, platform.os == "darwin" else {
                     continue
                 }

@@ -52,7 +52,7 @@ in the log; the listener and other process sessions remain active.
 Guest networking is applied by a dedicated guest network manager. It:
 
 - matches the NIC by MAC
-- configures IPv4, prefix, and gateway
+- configures IPv4 and optional IPv6 addresses, prefixes, and gateways
 - writes guest-supported DNS settings (`nameservers`, `domain`, and `searchDomains`)
 - returns the applied interface name and current IP
 
@@ -61,6 +61,8 @@ The guest-agent control channel can become ready before macOS registers the virt
 A missing MAC or a timeout during the read-only probe triggers another poll within the same deadline. This includes timeouts while connecting to the guest, waiting for the ready frame, or reading the inventory. Cancellation, invalid network attachments, and other errors end the wait immediately. Timeout diagnostics contain a bounded interface summary or an indication that the inventory timed out.
 
 The configuration request is sent once after this readiness check. Network setup does not run through the generic exec path. The guest then waits for the complete effective configuration, including the primary IPv6 route, against a 30-second monotonic deadline. Published addresses alone do not complete this wait. A timeout preserves the last state mismatch and rolls the preferences back through the existing transaction.
+
+macOS publishes IPv6 service state and the global primary route separately. If the primary service matches the request but the global IPv6 state stays absent for five consecutive seconds, the guest sends one notification for `State:/Network/Service/<service-id>/IPv6`. This asks IPMonitor to evaluate the route again without changing the service configuration. The guest continues checking the primary service, interface, and gateway within the original deadline.
 
 When cold bootstrap fails and the runtime confirms sidecar and network cleanup,
 it reports the terminal `bootstrapFailed` sandbox failure. CRI persists the

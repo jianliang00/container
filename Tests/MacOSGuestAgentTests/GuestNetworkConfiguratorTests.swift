@@ -359,9 +359,83 @@ struct GuestNetworkConfiguratorTests {
         }
     }
 
+    private static func observePrimaryIPv6(_ globalState: NSDictionary?, interfaceName: String = "en0") throws -> String {
+        try GuestSystemNetworkConfigurator.validateEnabledIPv6State(
+            request: Self.makeIPv6Interface(),
+            serviceID: "service-en0",
+            isPrimary: true,
+            protocolEnabled: true,
+            configuredProperties: Self.makeConfiguredIPv6Properties(),
+            setupProperties: Self.makeConfiguredIPv6Properties(),
+            effectiveProperties: Self.makeEffectiveIPv6Properties(interfaceName: interfaceName),
+            globalProperties: globalState
+        )
+    }
+
+    @Test
+    func requestsReevaluationOnlyAfterContinuousMissingGlobalIPv6() throws {
+        var elapsed: TimeInterval = 0
+        var notifications: [String] = []
+        let address = try GuestSystemNetworkConfigurator.waitForPublishedState(
+            now: { elapsed },
+            sleep: { elapsed += $0 },
+            notifyIPv6Service: { serviceID in
+                #expect(elapsed >= 10 && elapsed < 10.3)
+                notifications.append(serviceID)
+            }
+        ) {
+            // A mismatched service breaks the first four seconds of otherwise valid observations.
+            if (4..<5).contains(elapsed) {
+                return try Self.observePrimaryIPv6(nil, interfaceName: "en1")
+            }
+            guard !notifications.isEmpty else { return try Self.observePrimaryIPv6(nil) }
+            if elapsed < 11 {
+                return try Self.observePrimaryIPv6(Self.makeGlobalIPv6Properties(router: "fd42:10:244:22::9"))
+            }
+            return try Self.observePrimaryIPv6(Self.makeGlobalIPv6Properties())
+        }
+        #expect(notifications == ["service-en0"])
+        #expect(elapsed >= 11)
+        #expect(address == "fd42:10:244:22::2/64")
+    }
+
+    @Test
+    func missingGlobalIPv6StillTimesOutAfterOneNotification() {
+        var elapsed: TimeInterval = 0
+        var notifications: [String] = []
+        do {
+            _ = try GuestSystemNetworkConfigurator.waitForPublishedState(
+                now: { elapsed },
+                sleep: { elapsed += $0 },
+                notifyIPv6Service: { notifications.append($0) }
+            ) {
+                try Self.observePrimaryIPv6(nil)
+            }
+            Issue.record("A notification cannot substitute for a published route")
+        } catch {
+            #expect(error.localizedDescription.contains("active global IPv6 state is missing"))
+        }
+        #expect(elapsed == 30)
+        #expect(notifications == ["service-en0"])
+    }
+
+    @Test
+    func transientPublicationAndWrongRouterDoNotTriggerNotifications() throws {
+        var elapsed: TimeInterval = 0
+        _ = try GuestSystemNetworkConfigurator.waitForPublishedState(
+            now: { elapsed },
+            sleep: { elapsed += $0 },
+            notifyIPv6Service: { _ in Issue.record("Unexpected service notification") }
+        ) {
+            if elapsed < 3 { return try Self.observePrimaryIPv6(nil) }
+            let router = elapsed < 12 ? "fd42:10:244:22::9" : "fd42:10:244:22::1"
+            return try Self.observePrimaryIPv6(Self.makeGlobalIPv6Properties(router: router))
+        }
+        #expect(elapsed >= 12)
+    }
+
     @Test
     func rejectsInvalidActivePrimaryIPv6Route() {
-        let interface = Self.makeIPv6Interface()
         let invalidGlobalStates: [NSDictionary?] = [
             nil,
             Self.makeGlobalIPv6Properties(serviceID: "service-en1"),
@@ -371,16 +445,7 @@ struct GuestNetworkConfiguratorTests {
 
         for globalState in invalidGlobalStates {
             #expect(throws: (any Error).self) {
-                try GuestSystemNetworkConfigurator.validateEnabledIPv6State(
-                    request: interface,
-                    serviceID: "service-en0",
-                    isPrimary: true,
-                    protocolEnabled: true,
-                    configuredProperties: Self.makeConfiguredIPv6Properties(),
-                    setupProperties: Self.makeConfiguredIPv6Properties(),
-                    effectiveProperties: Self.makeEffectiveIPv6Properties(),
-                    globalProperties: globalState
-                )
+                try Self.observePrimaryIPv6(globalState)
             }
         }
     }

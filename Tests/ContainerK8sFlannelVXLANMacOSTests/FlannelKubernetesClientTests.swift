@@ -21,6 +21,21 @@ import Testing
 
 struct FlannelKubernetesClientTests {
     @Test
+    func nodeListRequiresAnInitialConsistentSnapshotThenUsesItsOpaqueVersion() throws {
+        for version: String? in [nil, "", "0"] {
+            #expect(FlannelKubernetesClient.nodeListQuery(after: version) == nil)
+        }
+        let body = Data(#"{"metadata":{"resourceVersion":"rv/42"},"items":[]}"#.utf8)
+        let list = try JSONDecoder().decode(FlannelNodeList.self, from: body)
+        #expect(
+            FlannelKubernetesClient.nodeListQuery(after: list.metadata?.resourceVersion) == [
+                URLQueryItem(name: "resourceVersion", value: "rv/42"),
+                URLQueryItem(name: "resourceVersionMatch", value: "NotOlderThan"),
+            ]
+        )
+    }
+
+    @Test
     func usesNodeClientCertificateOnlyForOwnNodeAnnotationWrites() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("flannel-node-writer-\(UUID().uuidString)", isDirectory: true)

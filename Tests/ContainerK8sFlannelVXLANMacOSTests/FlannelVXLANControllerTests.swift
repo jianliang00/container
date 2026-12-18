@@ -104,6 +104,81 @@ struct FlannelVXLANControllerTests {
     }
 
     @Test
+    func readTimeoutKeepsOnlyTheExistingLeaseAndRecoveryReconciles() async throws {
+        let fixture = try ControllerFixture(dualStackEnabled: true)
+        try await fixture.writeRuntimeState(podCIDR: "10.250.22.19/24", ipv6PodCIDR: "fd42:10:244:22::19/64")
+        let controller = try fixture.makeController()
+        let file = URL(fileURLWithPath: fixture.config.readyStatePath)
+        await fixture.kubernetes.failNextRead(URLError(.timedOut))
+        await #expect(throws: URLError.self) { try await controller.runOnce() }
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+
+        _ = try await controller.runOnce()
+        let original = try Data(contentsOf: file)
+        let writes = await fixture.kubernetes.patches.count
+        for _ in 0..<3 {
+            await fixture.kubernetes.failNextRead(URLError(.timedOut))
+            await #expect(throws: URLError.self) { try await controller.runOnce() }
+            #expect(try Data(contentsOf: file) == original)
+            #expect(await fixture.kubernetes.patches.count == writes)
+        }
+        let result = try await controller.runOnce()
+        #expect(result.ipv4Ready && result.ipv6Ready == true)
+        #expect(await fixture.kubernetes.patches.count == writes + 1)
+
+        fixture.ipv6TunnelBox.tunnel.stop()
+        await fixture.kubernetes.failNextRead(URLError(.timedOut))
+        await #expect(throws: URLError.self) { try await controller.runOnce() }
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test
+    func timeoutCannotHideTunnelFailureOrAnUncertainWrite() async throws {
+        let fixture = try ControllerFixture()
+        try await fixture.writeRuntimeState(podCIDR: "10.250.22.19/24")
+        let controller = try fixture.makeController()
+        _ = try await controller.runOnce()
+        await fixture.kubernetes.timeoutNextPatch()
+        await #expect(throws: URLError.self) { try await controller.runOnce() }
+        #expect(!FileManager.default.fileExists(atPath: fixture.config.readyStatePath))
+
+        _ = try await controller.runOnce()
+        fixture.tunnelBox.tunnel.stop()
+        await fixture.kubernetes.failNextRead(URLError(.timedOut))
+        await #expect(throws: URLError.self) { try await controller.runOnce() }
+        #expect(!FileManager.default.fileExists(atPath: fixture.config.readyStatePath))
+    }
+
+    @Test(arguments: [408, 504, 403])
+    func classifiesAPIServerReadTimeoutsByStatus(code: Int) async throws {
+        let fixture = try ControllerFixture()
+        try await fixture.writeRuntimeState(podCIDR: "10.250.22.19/24")
+        let controller = try fixture.makeController()
+        _ = try await controller.runOnce()
+        let file = URL(fileURLWithPath: fixture.config.readyStatePath)
+        let original = try Data(contentsOf: file)
+        let failure = FlannelVXLANError.kubernetesAPIStatus(code: code, path: "GET /api/v1/nodes", message: "timeout")
+        await fixture.kubernetes.failNextRead(failure)
+        await #expect(throws: failure) { try await controller.runOnce() }
+        if code == 403 {
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+        } else {
+            #expect(try Data(contentsOf: file) == original)
+        }
+    }
+
+    @Test
+    func permanentReadFailureWithdrawsReadiness() async throws {
+        let fixture = try ControllerFixture()
+        try await fixture.writeRuntimeState(podCIDR: "10.250.22.19/24")
+        let controller = try fixture.makeController()
+        _ = try await controller.runOnce()
+        await fixture.kubernetes.failNextRead(URLError(.userAuthenticationRequired))
+        await #expect(throws: URLError.self) { try await controller.runOnce() }
+        #expect(!FileManager.default.fileExists(atPath: fixture.config.readyStatePath))
+    }
+
+    @Test
     func reconcilesFeatureGatedDualStackIndependently() async throws {
         let fixture = try ControllerFixture(dualStackEnabled: true)
         try await fixture.writeRuntimeState(
@@ -1879,8 +1954,23 @@ private actor MockFlannelKubernetes: FlannelKubernetesReading, FlannelKubernetes
         configMapValue = configMap
     }
 
+    private var readFailure: (any Error)?
+    private var patchTimeout = false
+
+    func failNextRead(_ error: any Error) {
+        readFailure = error
+    }
+
+    func timeoutNextPatch() {
+        patchTimeout = true
+    }
+
     func nodes() async throws -> [FlannelNode] {
-        nodeValues
+        if let error = readFailure {
+            readFailure = nil
+            throw error
+        }
+        return nodeValues
     }
 
     func configMap(namespace: String, name: String) async throws -> FlannelConfigMap {
@@ -1893,6 +1983,10 @@ private actor MockFlannelKubernetes: FlannelKubernetesReading, FlannelKubernetes
 
     func patchOwnNodeAnnotations(_ patch: FlannelNodeAnnotationPatch) async throws -> FlannelNode {
         patches.append(patch)
+        if patchTimeout {
+            patchTimeout = false
+            throw URLError(.timedOut)
+        }
         if nextPatchIsNotFound {
             nextPatchIsNotFound = false
             throw FlannelVXLANError.kubernetesAPIStatus(

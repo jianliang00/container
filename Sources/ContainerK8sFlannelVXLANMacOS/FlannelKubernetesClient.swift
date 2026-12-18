@@ -32,6 +32,8 @@ public final class FlannelKubernetesClient: FlannelKubernetesReading, FlannelKub
     private let session: URLSession
     private let tokenProvider: KubernetesServiceAccountTokenProvider
     private let nodeWriter: FlannelKubernetesNodeWriter
+    private let versionLock = NSLock()
+    private var nodeListVersion: String?
 
     public convenience init(
         readConfig: KubeProxyKubeconfigClientConfig,
@@ -60,16 +62,19 @@ public final class FlannelKubernetesClient: FlannelKubernetesReading, FlannelKub
         }
         self.config = readConfig
 
+        let delegate = FlannelURLSessionDelegate(config: readConfig)
+        let tokenConfig = URLSessionConfiguration.ephemeral
+        tokenConfig.timeoutIntervalForRequest = 15
+        tokenConfig.timeoutIntervalForResource = 30
+        let tokenSession = URLSession(configuration: tokenConfig, delegate: delegate, delegateQueue: nil)
+        self.tokenProvider = KubernetesServiceAccountTokenProvider(config: readConfig, session: tokenSession)
+
+        // Bound the whole GET, including a stalled response body. Leave time for
+        // another reconciliation within the existing 15–20s dual-stack lease.
         let sessionConfig = URLSessionConfiguration.ephemeral
-        sessionConfig.timeoutIntervalForRequest = 15
-        sessionConfig.timeoutIntervalForResource = 30
-        let session = URLSession(
-            configuration: sessionConfig,
-            delegate: FlannelURLSessionDelegate(config: readConfig),
-            delegateQueue: nil
-        )
-        self.session = session
-        self.tokenProvider = KubernetesServiceAccountTokenProvider(config: readConfig, session: session)
+        sessionConfig.timeoutIntervalForRequest = 5
+        sessionConfig.timeoutIntervalForResource = 5
+        self.session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil)
         self.nodeWriter = try FlannelKubernetesNodeWriter(
             kubeconfigPath: nodeKubeconfigPath,
             nodeName: nodeName,
@@ -83,8 +88,24 @@ public final class FlannelKubernetesClient: FlannelKubernetesReading, FlannelKub
     }
 
     public func nodes() async throws -> [FlannelNode] {
-        let list: FlannelNodeList = try await get(path: "/api/v1/nodes")
+        // Bootstrap with a consistent LIST. Subsequent reads can use the API server's
+        // watch cache without accepting a snapshot older than the last one we saw.
+        let previous = versionLock.withLock { nodeListVersion }
+        let list: FlannelNodeList = try await get(path: "/api/v1/nodes", queryItems: Self.nodeListQuery(after: previous))
+        versionLock.withLock {
+            if nodeListVersion == previous {
+                nodeListVersion = list.metadata?.resourceVersion
+            }
+        }
         return list.items
+    }
+
+    static func nodeListQuery(after version: String?) -> [URLQueryItem]? {
+        guard let version, !version.isEmpty, version != "0" else { return nil }
+        return [
+            URLQueryItem(name: "resourceVersion", value: version),
+            URLQueryItem(name: "resourceVersionMatch", value: "NotOlderThan"),
+        ]
     }
 
     public func configMap(namespace: String, name: String) async throws -> FlannelConfigMap {
@@ -169,8 +190,8 @@ public final class FlannelKubernetesClient: FlannelKubernetesReading, FlannelKub
         )
     }
 
-    private func get<T: Decodable>(path: String) async throws -> T {
-        try await perform(request(path: path, method: "GET"))
+    private func get<T: Decodable>(path: String, queryItems: [URLQueryItem]? = nil) async throws -> T {
+        try await perform(request(path: path, queryItems: queryItems))
     }
 
     private func perform<T: Decodable>(_ request: URLRequest) async throws -> T {
@@ -182,8 +203,8 @@ public final class FlannelKubernetesClient: FlannelKubernetesReading, FlannelKub
             let body =
                 String(data: data.prefix(4096), encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            throw FlannelVXLANError.kubernetesAPI(
-                "\(request.httpMethod ?? "request") \(request.url?.path ?? "<unknown>") returned \(httpResponse.statusCode): \(body)"
+            throw FlannelVXLANError.kubernetesAPIStatus(
+                code: httpResponse.statusCode, path: "GET \(request.url?.path ?? "<unknown>")", message: body
             )
         }
         do {
@@ -195,7 +216,7 @@ public final class FlannelKubernetesClient: FlannelKubernetesReading, FlannelKub
         }
     }
 
-    private func request(path: String, method: String) async throws -> URLRequest {
+    private func request(path: String, queryItems: [URLQueryItem]?) async throws -> URLRequest {
         guard path.hasPrefix("/"), !path.contains("..") else {
             throw FlannelVXLANError.invalidConfiguration("invalid Kubernetes API path")
         }
@@ -203,13 +224,13 @@ public final class FlannelKubernetesClient: FlannelKubernetesReading, FlannelKub
             throw FlannelVXLANError.invalidConfiguration("invalid Kubernetes API server URL")
         }
         components.path = path
-        components.query = nil
+        components.queryItems = queryItems
         guard let url = components.url else {
             throw FlannelVXLANError.invalidConfiguration("failed to construct Kubernetes API URL")
         }
 
         var request = URLRequest(url: url)
-        request.httpMethod = method
+        request.httpMethod = "GET"
         request.addValue("application/json", forHTTPHeaderField: "Accept")
         if let token = try await tokenProvider.authorizationToken(), !token.isEmpty {
             request.addValue("Bearer \(token)", forHTTPHeaderField: "Authorization")

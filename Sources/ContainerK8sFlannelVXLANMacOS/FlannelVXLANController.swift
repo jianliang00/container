@@ -213,6 +213,10 @@ public actor FlannelVXLANController {
     public func runOnce() async throws -> FlannelVXLANReconcileResult {
         do {
             return try await reconcile()
+        } catch let timeout as SnapshotReadTimeout {
+            // Report the failed sync, but neither withdraw nor extend the previous
+            // lease. CRI still checks its generation, CIDRs, network and expiry.
+            throw timeout.cause
         } catch {
             let reconcileError = error
             do {
@@ -453,6 +457,23 @@ public actor FlannelVXLANController {
         )
     }
 
+    private struct SnapshotReadTimeout: Error {
+        let cause: any Error
+
+        init?(_ cause: any Error) {
+            switch cause {
+            case let error as URLError where error.code == .timedOut:
+                break
+            case FlannelVXLANError.kubernetesAPIStatus(code: 408, path: _, message: _),
+                FlannelVXLANError.kubernetesAPIStatus(code: 504, path: _, message: _):
+                break
+            default:
+                return nil
+            }
+            self.cause = cause
+        }
+    }
+
     private func reconcile() async throws -> FlannelVXLANReconcileResult {
         let persistedOwnership = try ownershipStateStore.load()
         let persistedHostIPv6GatewayOwnership = try hostIPv6GatewayOwnershipStore.load()
@@ -485,7 +506,20 @@ public actor FlannelVXLANController {
             name: config.configMapName
         )
         async let nodesRequest = kubernetes.nodes()
-        let (configMap, nodes) = try await (configMapRequest, nodesRequest)
+        let configMap: FlannelConfigMap
+        let nodes: [FlannelNode]
+        do {
+            (configMap, nodes) = try await (configMapRequest, nodesRequest)
+        } catch {
+            // Only tolerate a timeout before applying any of the new snapshot.
+            guard let timeout = SnapshotReadTimeout(error),
+                tunnel?.isRunning == true,
+                !config.dualStackEnabled || ipv6Tunnel?.isRunning == true
+            else {
+                throw error
+            }
+            throw timeout
+        }
 
         let networkConfig: FlannelNetworkConfig
         do {

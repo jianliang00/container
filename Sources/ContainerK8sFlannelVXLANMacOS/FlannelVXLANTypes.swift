@@ -553,9 +553,11 @@ public struct FlannelObjectMeta: Codable, Sendable, Hashable {
 }
 
 public struct FlannelNodeList: Codable, Sendable, Hashable {
+    public var metadata: FlannelObjectMeta?
     public var items: [FlannelNode]
 
-    public init(items: [FlannelNode]) {
+    public init(items: [FlannelNode], metadata: FlannelObjectMeta? = nil) {
+        self.metadata = metadata
         self.items = items
     }
 }

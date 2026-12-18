@@ -1,9 +1,25 @@
-# Packing an EFI sandbox disk
+# Packaging an ARM64 Linux EFI disk
 
-Start with a trusted, powered-off, raw Linux arm64 EFI disk. The guest must
-provide the runtime's guest agent protocol over virtio sockets. On macOS,
-use an APFS volume with enough space for the disk and any exported archive.
+Use a powered-off raw disk containing the EFI system partition and the root
+filesystem. Convert QCOW2 with `qemu-img convert -f qcow2 -O raw source.img disk.img`
+first. Use a new output directory on an APFS volume with room for the archive.
 
+```sh
+container vm package --linux-efi --input disk.img --output layout --reference local/efi:build1
+COPYFILE_DISABLE=1 tar -C layout -cf efi.tar oci-layout index.json blobs
+container image load --input efi.tar
+```
+
+The command prints the OCI index digest. The linux/arm64 manifest contains
+a disk layout followed by sparse, Zstandard-compressed chunks. Identical
+chunks share a blob. The image service must support chunked EFI disks.
+Packaging does not check bootability. A standalone Linux guest can boot
+with EFI. Kross sandbox use also requires the guest agent protocol over
+virtio sockets. Keep archives private if they contain credentials.
+
+## Single-layer compatibility tool
+
+The Python packer targets runtimes that expect one raw disk layer.
 From the repository root, select a new output directory and a tagged reference.
 
 ```sh

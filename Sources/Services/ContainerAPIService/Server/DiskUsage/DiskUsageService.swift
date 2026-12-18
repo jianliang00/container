@@ -98,11 +98,11 @@ extension DiskUsageService {
 
     private func calculateMacOSGuestCacheUsage() async throws -> CacheStats {
         let images = try await ClientImage.list()
-        let liveDarwinManifestDigests = try await self.liveDarwinManifestDigests(for: images)
+        let liveDiskManifestDigests = try await self.liveDiskManifestDigests(for: images)
 
         let rebuildUsage = try MacOSGuestCache.rebuildCacheUsage(
             cacheDir: MacOSGuestCache.rebuildCacheDirectory(),
-            liveManifestDigests: liveDarwinManifestDigests
+            liveManifestDigests: liveDiskManifestDigests
         )
         let guestDiskUsage = try MacOSGuestCache.guestDiskCacheUsage(
             cacheDir: MacOSGuestCache.guestDiskCacheDirectory(appRoot: self.appRoot)
@@ -124,7 +124,7 @@ extension DiskUsageService {
         )
     }
 
-    private func liveDarwinManifestDigests(for images: [ClientImage]) async throws -> Set<String> {
+    private func liveDiskManifestDigests(for images: [ClientImage]) async throws -> Set<String> {
         var digests = Set<String>()
 
         for image in images {
@@ -136,6 +136,10 @@ extension DiskUsageService {
                     continue
                 }
 
+                if descriptor.platform?.os == "linux", descriptor.annotations?[MacOSImageContract.roleAnnotation] == MacOSImageRole.sandbox.rawValue {
+                    digests.insert(descriptor.digest)
+                    continue
+                }
                 guard let platform = descriptor.platform, platform.os == "darwin" else {
                     continue
                 }

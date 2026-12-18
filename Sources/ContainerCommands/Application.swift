@@ -88,7 +88,8 @@ public struct Application: AsyncLoggableCommand {
             CommandGroup(
                 name: "Machine",
                 subcommands: [
-                    MachineCommand.self
+                    MachineCommand.self,
+                    VMCommand.self,
                 ]
             ),
             CommandGroup(

@@ -33,6 +33,23 @@ struct MacOSImageContractTests {
     }
 
     @Test
+    func linuxEFIRejectsIncompleteOrMixedLayerSets() throws {
+        let role = MacOSImageContract.annotations(for: .sandbox)
+        let layout = Descriptor(mediaType: MacOSImageOCIMediaTypes.diskLayout, digest: "sha256:" + String(repeating: "a", count: 64), size: 512)
+        let chunk = Descriptor(mediaType: MacOSImageOCIMediaTypes.diskChunk, digest: "sha256:" + String(repeating: "b", count: 64), size: 128)
+        let raw = Descriptor(mediaType: MacOSImageContract.linuxBootDiskMediaType, digest: chunk.digest, size: 4096)
+        let config = sandboxManifest().config
+        for layers in [[layout], [chunk, layout], [layout, raw], [raw, chunk], [layout, chunk, raw]] {
+            #expect(throws: MacOSImageContractError.invalidLinuxBootDisk) {
+                try MacOSImageContract.LinuxEFIDisk(descriptorAnnotations: role, manifest: .init(config: config, layers: layers))
+            }
+        }
+        #expect(throws: MacOSImageContractError.sandboxImageRequired) {
+            try MacOSImageContract.LinuxEFIDisk(descriptorAnnotations: nil, manifest: .init(config: config, layers: [layout, chunk]))
+        }
+    }
+
+    @Test
     func linuxEFIDiskRequiresSandboxRoleAndOneRawDisk() throws {
         let disk = Descriptor(mediaType: MacOSImageContract.linuxBootDiskMediaType, digest: "sha256:disk", size: 4096)
         let role = MacOSImageContract.annotations(for: .sandbox)

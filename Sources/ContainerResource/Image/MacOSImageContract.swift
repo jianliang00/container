@@ -56,7 +56,7 @@ extension MacOSImageContractError: LocalizedError {
         case .invalidWorkloadPlatform(let os, let architecture):
             return "expected darwin/arm64 workload image config, got \(os)/\(architecture)"
         case .invalidLinuxBootDisk:
-            return "linux/arm64 sandbox requires a single raw EFI boot disk"
+            return "linux/arm64 sandbox requires a RAW EFI disk or a disk layout with ordered chunks"
         case .workloadImageContainsSandboxLayers:
             return "macOS workload image cannot include sandbox VM artifact layers"
         }
@@ -87,6 +87,42 @@ public enum MacOSImageContract {
             throw MacOSImageContractError.invalidLinuxBootDisk
         }
         return disk
+    }
+
+    /// Linux EFI v1 is one RAW blob. The chunked variant carries only the
+    /// shared disk layout and its ordered chunks, without macOS VM identity.
+    package enum LinuxEFIDisk {
+        case raw(Descriptor)
+        case chunked(layout: Descriptor, chunks: [Descriptor])
+
+        package init(descriptorAnnotations: [String: String]?, manifest: Manifest) throws {
+            guard let layout = manifest.layers.first, layout.mediaType == MacOSImageOCIMediaTypes.diskLayout else {
+                self = .raw(try MacOSImageContract.linuxBootDisk(descriptorAnnotations: descriptorAnnotations, manifest: manifest))
+                return
+            }
+            guard try MacOSImageContract.role(descriptorAnnotations: descriptorAnnotations, manifestAnnotations: manifest.annotations) == .sandbox else {
+                throw MacOSImageContractError.sandboxImageRequired
+            }
+            let chunks = manifest.layers.dropFirst()
+            guard MacOSDiskChain.isBlob(layout), layout.size <= 1 << 20, (1...1024).contains(chunks.count),
+                chunks.allSatisfy({ $0.mediaType == MacOSImageOCIMediaTypes.diskChunk && MacOSDiskChain.isBlob($0) })
+            else { throw MacOSImageContractError.invalidLinuxBootDisk }
+            self = .chunked(layout: layout, chunks: Array(chunks))
+        }
+
+        package func resolve(
+            manifestDigest: String, cacheDirectory: URL = MacOSGuestCache.rebuildCacheDirectory(), content: @Sendable (String) async throws -> (any Content)?
+        ) async throws -> URL {
+            switch self {
+            case .raw(let disk):
+                guard let blob = try await content(disk.digest), try blob.size() == UInt64(disk.size) else {
+                    throw MacOSImageContractError.invalidLinuxBootDisk
+                }
+                return blob.path
+            case .chunked(let layout, let chunks):
+                return try await MacOSDiskChain.rebuildDisk(base: layout, chunks: chunks, cacheKey: manifestDigest, cacheDirectory: cacheDirectory, content: content)
+            }
+        }
     }
 
     public static func annotations(for role: MacOSImageRole) -> [String: String] {

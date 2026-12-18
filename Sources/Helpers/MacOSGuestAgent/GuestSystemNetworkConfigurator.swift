@@ -589,7 +589,13 @@ struct GuestSystemNetworkConfigurator {
             throw makeSystemConfigurationError("create dynamic store session")
         }
 
-        return try waitForPublishedState {
+        return try waitForPublishedState(
+            notifyIPv6Service: { serviceID in
+                // Ask IPMonitor to re-evaluate the primary route without rewriting any network state.
+                let key = "State:/Network/Service/\(serviceID)/IPv6"
+                _ = SCDynamicStoreNotifyValue(store, key as CFString)
+            }
+        ) {
             let globalIPv6Properties = dynamicStoreDictionary(
                 store: store,
                 key: SCDynamicStoreKeyCreateNetworkGlobalEntity(
@@ -627,13 +633,21 @@ struct GuestSystemNetworkConfigurator {
         }
     }
 
+    private struct MissingGlobalIPv6: LocalizedError {
+        let serviceID: String
+        var errorDescription: String? { "active global IPv6 state is missing" }
+    }
+
     // Address and default-route publication converge asynchronously during guest boot.
     static func waitForPublishedState<Value>(
         now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+        notifyIPv6Service: (String) -> Void = { _ in },
         observe: () throws -> Value
     ) throws -> Value {
         let deadline = now() + 30
+        var missingSince: TimeInterval?
+        var notified = false
         var lastMismatch = "active network state was not published"
         while now() < deadline {
             do {
@@ -645,6 +659,21 @@ struct GuestSystemNetworkConfigurator {
                 return value
             } catch {
                 lastMismatch = error.localizedDescription
+                // Allow normal boot convergence. A persistent gap after the primary service
+                // matches gets one notification, still subject to the original deadline.
+                if let missing = error as? MissingGlobalIPv6, !notified {
+                    let current = now()
+                    if let missingSince {
+                        if current - missingSince >= 5, current < deadline {
+                            notified = true
+                            notifyIPv6Service(missing.serviceID)
+                        }
+                    } else {
+                        missingSince = current
+                    }
+                } else {
+                    missingSince = nil
+                }
             }
             let remaining = deadline - now()
             guard remaining > 0 else { break }
@@ -933,7 +962,7 @@ struct GuestSystemNetworkConfigurator {
         globalProperties: NSDictionary?
     ) throws {
         guard let globalProperties else {
-            throw makeError("active global IPv6 state is missing")
+            throw MissingGlobalIPv6(serviceID: serviceID)
         }
         let primaryService = nonEmptyString(
             globalProperties[kSCDynamicStorePropNetPrimaryService as String]

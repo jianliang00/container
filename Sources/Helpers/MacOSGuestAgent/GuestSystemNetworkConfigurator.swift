@@ -593,7 +593,7 @@ struct GuestSystemNetworkConfigurator {
             notifyIPv6Service: { serviceID in
                 // Ask IPMonitor to re-evaluate the primary route without rewriting any network state.
                 let key = "State:/Network/Service/\(serviceID)/IPv6"
-                _ = SCDynamicStoreNotifyValue(store, key as CFString)
+                return SCDynamicStoreNotifyValue(store, key as CFString)
             }
         ) {
             let globalIPv6Properties = dynamicStoreDictionary(
@@ -642,12 +642,13 @@ struct GuestSystemNetworkConfigurator {
     static func waitForPublishedState<Value>(
         now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
-        notifyIPv6Service: (String) -> Void = { _ in },
+        notifyIPv6Service: (String) -> Bool = { _ in false },
         observe: () throws -> Value
     ) throws -> Value {
         let deadline = now() + 30
         var missingSince: TimeInterval?
-        var notified = false
+        var notificationAttempts = 0
+        var acceptedNotifications = 0
         var lastMismatch = "active network state was not published"
         while now() < deadline {
             do {
@@ -659,17 +660,19 @@ struct GuestSystemNetworkConfigurator {
                 return value
             } catch {
                 lastMismatch = error.localizedDescription
-                // Allow normal boot convergence. A persistent gap after the primary service
-                // matches gets one notification, still subject to the original deadline.
-                if let missing = error as? MissingGlobalIPv6, !notified {
+                // IPMonitor can accept a notification before the route settles. Allow
+                // one retry after another continuous gap with a matching service.
+                if let missing = error as? MissingGlobalIPv6, notificationAttempts < 2 {
                     let current = now()
-                    if let missingSince {
-                        if current - missingSince >= 5, current < deadline {
-                            notified = true
-                            notifyIPv6Service(missing.serviceID)
+                    let start = missingSince ?? current
+                    if current < deadline, current - start >= 5 {
+                        notificationAttempts += 1
+                        if notifyIPv6Service(missing.serviceID) {
+                            acceptedNotifications += 1
                         }
+                        missingSince = nil
                     } else {
-                        missingSince = current
+                        missingSince = start
                     }
                 } else {
                     missingSince = nil
@@ -678,6 +681,9 @@ struct GuestSystemNetworkConfigurator {
             let remaining = deadline - now()
             guard remaining > 0 else { break }
             sleep(min(0.1, remaining))
+        }
+        if notificationAttempts > 0 {
+            lastMismatch += " (IPv6 service notifications accepted \(acceptedNotifications)/\(notificationAttempts))"
         }
         throw makeError("active SystemConfiguration state did not match the request before the convergence deadline: \(lastMismatch)")
     }

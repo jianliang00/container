@@ -382,6 +382,7 @@ struct GuestNetworkConfiguratorTests {
             notifyIPv6Service: { serviceID in
                 #expect(elapsed >= 10 && elapsed < 10.3)
                 notifications.append(serviceID)
+                return true
             }
         ) {
             // A mismatched service breaks the first four seconds of otherwise valid observations.
@@ -400,23 +401,52 @@ struct GuestNetworkConfiguratorTests {
     }
 
     @Test
-    func missingGlobalIPv6StillTimesOutAfterOneNotification() {
+    func retriesOnlyAfterAnotherContinuousGap() throws {
+        var elapsed: TimeInterval = 0
+        var attempts: [TimeInterval] = []
+        let address = try GuestSystemNetworkConfigurator.waitForPublishedState(
+            now: { elapsed },
+            sleep: { elapsed += $0 },
+            notifyIPv6Service: { serviceID in
+                #expect(serviceID == "service-en0")
+                attempts.append(elapsed)
+                return true
+            }
+        ) {
+            if (8..<9).contains(elapsed) {
+                return try Self.observePrimaryIPv6(Self.makeGlobalIPv6Properties(router: "fd42:10:244:22::9"))
+            }
+            guard attempts.count == 2 else { return try Self.observePrimaryIPv6(nil) }
+            return try Self.observePrimaryIPv6(Self.makeGlobalIPv6Properties())
+        }
+        #expect(attempts.count == 2)
+        #expect(attempts[0] >= 5 && attempts[0] < 5.2)
+        #expect(attempts[1] >= 14 && attempts[1] < 14.3)
+        #expect(address == "fd42:10:244:22::2/64")
+    }
+
+    @Test
+    func missingGlobalIPv6StillTimesOutAfterTwoNotifications() {
         var elapsed: TimeInterval = 0
         var notifications: [String] = []
         do {
             _ = try GuestSystemNetworkConfigurator.waitForPublishedState(
                 now: { elapsed },
                 sleep: { elapsed += $0 },
-                notifyIPv6Service: { notifications.append($0) }
+                notifyIPv6Service: { serviceID in
+                    notifications.append(serviceID)
+                    return notifications.count == 2
+                }
             ) {
                 try Self.observePrimaryIPv6(nil)
             }
             Issue.record("A notification cannot substitute for a published route")
         } catch {
             #expect(error.localizedDescription.contains("active global IPv6 state is missing"))
+            #expect(error.localizedDescription.contains("IPv6 service notifications accepted 1/2"))
         }
         #expect(elapsed == 30)
-        #expect(notifications == ["service-en0"])
+        #expect(notifications == ["service-en0", "service-en0"])
     }
 
     @Test
@@ -425,7 +455,10 @@ struct GuestNetworkConfiguratorTests {
         _ = try GuestSystemNetworkConfigurator.waitForPublishedState(
             now: { elapsed },
             sleep: { elapsed += $0 },
-            notifyIPv6Service: { _ in Issue.record("Unexpected service notification") }
+            notifyIPv6Service: { _ in
+                Issue.record("Unexpected service notification")
+                return false
+            }
         ) {
             if elapsed < 3 { return try Self.observePrimaryIPv6(nil) }
             let router = elapsed < 12 ? "fd42:10:244:22::9" : "fd42:10:244:22::1"

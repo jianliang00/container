@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 import ContainerizationError
+import Darwin
 import Foundation
 import Testing
 
@@ -25,6 +26,20 @@ struct MacOSRuntimeCleanupTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         return root
+    }
+
+    private func confirmStopped(_ root: URL) throws {
+        try MacOSRuntimeCleanup().confirmStopped(
+            id: root.lastPathComponent,
+            root: root,
+            parentLabel: "gui/501/parent",
+            sidecarLabel: "gui/501/sidecar"
+        )
+    }
+
+    private func expectVMFileInUse(_ root: URL) {
+        let error = #expect(throws: ContainerizationError.self) { try confirmStopped(root) }
+        #expect(error?.code == .invalidState)
     }
 
     @Test(arguments: ["AuxiliaryStorage", "active.asif"])
@@ -47,24 +62,115 @@ struct MacOSRuntimeCleanupTests {
         }
         try output.close()
         try FileManager.default.removeItem(at: file)
-        let cleanup = MacOSRuntimeCleanup()
-        #expect(throws: (any Error).self) {
-            try cleanup.confirmStopped(
-                id: root.lastPathComponent,
-                root: root,
-                parentLabel: "gui/501/parent",
-                sidecarLabel: "gui/501/sidecar"
-            )
-        }
+        expectVMFileInUse(root)
         child.terminate()
         child.waitUntilExit()
-        try cleanup.confirmStopped(
-            id: root.lastPathComponent,
-            root: root,
-            parentLabel: "gui/501/parent",
-            sidecarLabel: "gui/501/sidecar"
-        )
+        try confirmStopped(root)
         #expect(!MacOSRuntimeCleanup.isPending(root: root))
+    }
+
+    @Test
+    func nativeInspectionDetectsAnUnlinkedMappingAfterDescriptorClose() throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("Disk.img")
+        let length = Int(getpagesize())
+        try Data(repeating: 1, count: length).write(to: file)
+
+        do {
+            let input = try FileHandle(forReadingFrom: file)
+            let mapping = try #require(mmap(nil, length, PROT_READ, MAP_SHARED, input.fileDescriptor, 0))
+            try #require(mapping != MAP_FAILED)
+            defer { munmap(mapping, length) }
+            try input.close()
+            try FileManager.default.removeItem(at: file)
+            #expect(mapping.load(as: UInt8.self) == 1)
+            expectVMFileInUse(root)
+        }
+        try confirmStopped(root)
+    }
+
+    @Test(.enabled(if: sysconf(_SC_OPEN_MAX) > 2048))
+    func nativeInspectionDetectsDescriptorsAboveTheScannerLimit() throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("Disk.asif")
+        try Data().write(to: file)
+
+        do {
+            let input = try FileHandle(forReadingFrom: file)
+            let fd = fcntl(input.fileDescriptor, F_DUPFD_CLOEXEC, 2048)
+            try #require(fd >= 2048)
+            defer { close(fd) }
+            try input.close()
+            try FileManager.default.removeItem(at: file)
+            expectVMFileInUse(root)
+        }
+        try confirmStopped(root)
+    }
+
+    @Test
+    func progressingFileScanHasABoundedGracePeriod() {
+        var scan = MacOSRuntimeCleanup.FileScanWait()
+        var samples = 0
+        func advancing() -> Int32? {
+            samples += 1
+            return Int32(samples)
+        }
+        for second in 0..<15 {
+            let waiting = scan.shouldWait(elapsed: .seconds(second), systemCalls: advancing)
+            #expect(waiting)
+            if second < 2 { #expect(samples == 0) }
+        }
+        let expired = !scan.shouldWait(elapsed: .seconds(15), systemCalls: advancing)
+        #expect(expired)
+        #expect(samples == 3)
+    }
+
+    @Test(arguments: [nil, 9, 10] as [Int32?])
+    func stalledOrUnreadableFileScanGetsNoExtraTime(calls: Int32?) {
+        var scan = MacOSRuntimeCleanup.FileScanWait()
+        let initial = scan.shouldWait(elapsed: .seconds(2), systemCalls: { 10 })
+        let extended = scan.shouldWait(elapsed: .seconds(5), systemCalls: { calls })
+        #expect(initial && !extended)
+    }
+
+    @Test
+    func aLateOrUnavailableBaselineCannotExtendTheScan() {
+        var late = MacOSRuntimeCleanup.FileScanWait()
+        let missed = late.shouldWait(elapsed: .seconds(5), systemCalls: { 100 })
+        #expect(!missed)
+
+        var unavailable = MacOSRuntimeCleanup.FileScanWait()
+        let initial = unavailable.shouldWait(elapsed: .seconds(2), systemCalls: { nil })
+        let extended = unavailable.shouldWait(elapsed: .seconds(5), systemCalls: { 100 })
+        #expect(initial && !extended)
+    }
+
+    @Test
+    func fileScanMustContinueMakingProgressForEachExtension() {
+        var scan = MacOSRuntimeCleanup.FileScanWait()
+        let initial = scan.shouldWait(elapsed: .seconds(2), systemCalls: { 100 })
+        let first = scan.shouldWait(elapsed: .seconds(5), systemCalls: { 200 })
+        let second = scan.shouldWait(elapsed: .seconds(10), systemCalls: { 200 })
+        #expect(initial && first && !second)
+    }
+
+    @Test(arguments: [true, false])
+    func incompleteFileScanRetainsCleanupRecord(nonzeroExit: Bool) throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var cleanup = MacOSRuntimeCleanup()
+        cleanup.run = { executable, _ in
+            if executable == .launchctl {
+                return .init(status: 113, output: "", error: "Could not find service")
+            }
+            return .init(status: nonzeroExit ? 1 : 0, output: "", error: nonzeroExit ? "" : "incomplete scan")
+        }
+        #expect(throws: (any Error).self) {
+            try cleanup.stop(id: root.lastPathComponent, root: root, sidecarLabel: "gui/501/sidecar")
+        }
+        #expect(MacOSRuntimeCleanup.isPending(root: root))
     }
 
     @Test
@@ -79,7 +185,7 @@ struct MacOSRuntimeCleanupTests {
         cleanup.sleep = {}
         cleanup.processIdentity = { _ in nil }
         cleanup.run = { executable, args in
-            if executable.hasSuffix("lsof") {
+            if executable == .fileScan {
                 scans += 1
                 return .init(
                     status: 0,
@@ -129,7 +235,7 @@ struct MacOSRuntimeCleanupTests {
         cleanup.sleep = {}
         cleanup.processIdentity = { _ in nil }
         cleanup.run = { executable, args in
-            if executable.hasSuffix("lsof") { return .init(status: 0, output: "") }
+            if executable == .fileScan { return .init(status: 0, output: "") }
             #expect(args.last == label)
             if args[0] == "bootout" {
                 removed = true
@@ -183,7 +289,7 @@ struct MacOSRuntimeCleanupTests {
         cleanup.attempts = 2
         cleanup.sleep = {}
         cleanup.run = { executable, _ in
-            executable.hasSuffix("lsof")
+            executable == .fileScan
                 ? .init(
                     status: 0,
                     output: "p42\nn\(root.path)/AuxiliaryStorage (deleted)\n"
@@ -238,7 +344,7 @@ struct MacOSRuntimeCleanupTests {
         cleanup.sleep = {}
         cleanup.processIdentity = { _ in nil }
         cleanup.run = { executable, args in
-            if executable.hasSuffix("lsof") {
+            if executable == .fileScan {
                 return .init(status: 0, output: "")
             }
             let label = args[1]
@@ -276,7 +382,7 @@ struct MacOSRuntimeCleanupTests {
         var openASIF = false
         cleanup.processIdentity = { .init(pid: $0, startSeconds: startSeconds, startMicroseconds: 0) }
         cleanup.run = { executable, args in
-            if executable.hasSuffix("lsof") {
+            if executable == .fileScan {
                 return .init(status: 0, output: openASIF ? "n\(root.path)/active.asif (deleted)\n" : "")
             }
             if args[0] == "bootout" {

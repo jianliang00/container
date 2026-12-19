@@ -36,13 +36,18 @@ public struct MacOSRuntimeCleanup {
         let identity: ProcessIdentity
     }
 
+    enum Command: String {
+        case launchctl = "/bin/launchctl"
+        case fileScan = "/usr/sbin/lsof"
+    }
+
     struct CommandResult {
         var status: Int32
         var output: String
         var error: String = ""
     }
 
-    var run: (String, [String]) throws -> CommandResult = Self.runCommand
+    var run: (Command, [String]) throws -> CommandResult = Self.runCommand
     var processIdentity: (Int32) throws -> ProcessIdentity? = Self.inspectProcessIdentity
     var sleep: () -> Void = { Thread.sleep(forTimeInterval: 0.1) }
     var attempts = 50
@@ -221,7 +226,7 @@ public struct MacOSRuntimeCleanup {
     }
 
     private func servicePID(label: String) throws -> Int32? {
-        let result = try run("/bin/launchctl", ["print", label])
+        let result = try run(.launchctl, ["print", label])
         if result.status == 0 {
             for line in result.output.split(separator: "\n") {
                 let fields = line.split(whereSeparator: { $0.isWhitespace })
@@ -269,7 +274,7 @@ public struct MacOSRuntimeCleanup {
                 guard currentPID == pid || currentPID == 0 else {
                     throw ContainerizationError(.invalidState, message: "launchd service changed before removing \(label)")
                 }
-                bootout = try run("/bin/launchctl", ["bootout", label])
+                bootout = try run(.launchctl, ["bootout", label])
             }
         }
         // A failed bootout can race a successful stop by another caller.
@@ -292,10 +297,9 @@ public struct MacOSRuntimeCleanup {
     private func hasOpenVMFiles(root: URL) throws -> Bool {
         // Enumerate names instead of querying an inode so open, unlinked files
         // remain visible. Never signal processes found by this read-only scan.
-        let result = try run(
-            "/usr/sbin/lsof",
-            ["-nP", "-w", "-Fn", "-u", String(getuid())]
-        )
+        // Darwin supplies vnode paths through libproc. Skip blocking mount
+        // lookups (-b), but keep mapped files even after the last fd closes.
+        let result = try run(.fileScan, ["-b", "-nP", "-w", "-Fn", "-u", String(getuid())])
         guard result.status == 0, result.error.isEmpty else {
             throw ContainerizationError(
                 .internalError,
@@ -330,8 +334,39 @@ public struct MacOSRuntimeCleanup {
         }
     }
 
+    // A throttled scanner can spend most of its wall time waiting for CPU.
+    // Sample only slow scans. Grant another interval only if the same scan
+    // is still making system calls. A counter is never proof of file closure.
+    struct FileScanWait {
+        private var nextCheck: Duration = .seconds(2)
+        private var previousCalls: Int32?
+
+        mutating func shouldWait(elapsed: Duration, systemCalls: () -> Int32?) -> Bool {
+            guard elapsed >= nextCheck else { return true }
+            guard elapsed < .seconds(15) else { return false }
+
+            if nextCheck == .seconds(2) {
+                guard elapsed < .seconds(5) else { return false }
+                previousCalls = systemCalls()
+                nextCheck = .seconds(5)
+            } else {
+                guard let previousCalls, let current = systemCalls(), current > previousCalls else { return false }
+                self.previousCalls = current
+                nextCheck += .seconds(5)
+            }
+            return elapsed < nextCheck
+        }
+    }
+
+    private static func systemCalls(pid: Int32) -> Int32? {
+        var info = proc_taskinfo()
+        let size = Int32(MemoryLayout<proc_taskinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, size) == size else { return nil }
+        return info.pti_syscalls_unix
+    }
+
     private static func runCommand(
-        _ executable: String,
+        _ command: Command,
         _ arguments: [String]
     ) throws -> CommandResult {
         let directory = FileManager.default.temporaryDirectory
@@ -353,20 +388,37 @@ public struct MacOSRuntimeCleanup {
             try? err.close()
         }
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
+        if command == .fileScan {
+            // Darwin lsof calls close() up to its descriptor limit at startup.
+            // Limit only the scanner, never the runtime or the processes it
+            // inspects. If the limit cannot be changed, still run the scan.
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            let scan = #"ulimit -n 1024 2>/dev/null || true; exec "$@""#
+            process.arguments = ["-c", scan, "lsof", command.rawValue] + arguments
+        } else {
+            process.executableURL = URL(fileURLWithPath: command.rawValue)
+            process.arguments = arguments
+        }
         process.standardOutput = out
         process.standardError = err
         try process.run()
-        let deadline = Date().addingTimeInterval(5)
-        while process.isRunning && Date() < deadline {
+        let clock = ContinuousClock()
+        let start = clock.now
+        var scan = FileScanWait()
+        while process.isRunning {
+            let elapsed = start.duration(to: clock.now)
+            if command == .fileScan {
+                guard scan.shouldWait(elapsed: elapsed, systemCalls: { Self.systemCalls(pid: process.processIdentifier) }) else { break }
+            } else if elapsed >= .seconds(5) {
+                break
+            }
             Thread.sleep(forTimeInterval: 0.02)
         }
         if process.isRunning {
             kill(process.processIdentifier, SIGKILL)
             throw ContainerizationError(
                 .timeout,
-                message: "timed out executing \(executable)"
+                message: "timed out executing \(command.rawValue)"
             )
         }
         process.waitUntilExit()

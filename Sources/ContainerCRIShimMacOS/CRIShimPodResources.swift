@@ -23,29 +23,40 @@ enum CRIShimPodResourceAnnotation {
     static let memoryBytes = "io.kubernetes.cri.macos/memory-bytes"
 }
 
-func resolveCRIShimPodResources(annotations: [String: String], defaults: RuntimeResources) throws -> MacOSVirtualMachineResources {
-    let version = annotations[CRIShimPodResourceAnnotation.version]
-    let cpu = annotations[CRIShimPodResourceAnnotation.cpuMillis]
-    let memory = annotations[CRIShimPodResourceAnnotation.memoryBytes]
-    switch version {
-    case "v1alpha2": break
-    case nil, "v1alpha1":
-        guard cpu == nil && memory == nil else {
-            throw CRIShimError.invalidArgument("macOS resource annotations require pod-sandbox-config-version=v1alpha2")
+/// Exact Pod budgets supplied by kubelet, before VM defaults or CPU rounding.
+public struct CRIShimPodResourceRequest: Equatable, Sendable {
+    public let cpuMillis: UInt64?
+    public let memoryBytes: UInt64?
+
+    public init(annotations: [String: String]) throws {
+        let version = annotations[CRIShimPodResourceAnnotation.version]
+        let cpu = annotations[CRIShimPodResourceAnnotation.cpuMillis]
+        let memory = annotations[CRIShimPodResourceAnnotation.memoryBytes]
+        switch version {
+        case "v1alpha2": break
+        case nil, "v1alpha1":
+            guard cpu == nil && memory == nil else {
+                throw CRIShimError.invalidArgument("macOS resource annotations require pod-sandbox-config-version=v1alpha2")
+            }
+        default:
+            throw CRIShimError.invalidArgument("unsupported macOS sandbox contract: \(version ?? "")")
         }
-    default:
-        throw CRIShimError.invalidArgument("unsupported macOS sandbox contract: \(version ?? "")")
+        cpuMillis = try cpu.map { try positiveResourceInteger($0, field: CRIShimPodResourceAnnotation.cpuMillis) }
+        memoryBytes = try memory.map { try positiveResourceInteger($0, field: CRIShimPodResourceAnnotation.memoryBytes) }
     }
+}
+
+func resolveCRIShimPodResources(annotations: [String: String], defaults: RuntimeResources) throws -> MacOSVirtualMachineResources {
+    let request = try CRIShimPodResourceRequest(annotations: annotations)
     var cpus = defaults.cpus ?? RuntimeResources.defaultMacOSCPUCount
     var bytes = defaults.memoryInBytes ?? RuntimeResources.defaultMacOSMemoryInBytes
-    if let cpu {
-        let millis = try positiveResourceInteger(cpu, field: CRIShimPodResourceAnnotation.cpuMillis)
+    if let millis = request.cpuMillis {
         // Integer division avoids overflowing when rounding fractional CPUs up.
         let count = millis / 1000 + (millis % 1000 == 0 ? 0 : 1)
         guard let value = Int(exactly: count) else { throw CRIShimError.invalidArgument("VM CPU count overflows") }
         cpus = value
     }
-    if let memory { bytes = try positiveResourceInteger(memory, field: CRIShimPodResourceAnnotation.memoryBytes) }
+    if let memory = request.memoryBytes { bytes = memory }
     do {
         return try MacOSVirtualMachineResources(cpus: cpus, memoryInBytes: bytes)
     } catch {

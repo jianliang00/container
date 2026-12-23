@@ -109,6 +109,7 @@ public struct MacOSKubeadmJoinOptions: Sendable, Equatable {
     public var runtimeClasses: [MacOSKubeadmRuntimeClassProfile]
     public var networkMode: MacOSKubeadmNetworkMode
     public var enableDualStack: Bool
+    public var interactiveCRI: Bool
     public var vmnetDisconnectRecovery: MacOSKubeadmVMNetDisconnectRecovery
     public var masqueradeIPv6PodTraffic: Bool?
     public var ipv6EgressInterface: String?
@@ -138,6 +139,7 @@ public struct MacOSKubeadmJoinOptions: Sendable, Equatable {
         runtimeClasses: [MacOSKubeadmRuntimeClassProfile] = [],
         networkMode: MacOSKubeadmNetworkMode = .full,
         enableDualStack: Bool = false,
+        interactiveCRI: Bool = false,
         vmnetDisconnectRecovery: MacOSKubeadmVMNetDisconnectRecovery = .disabled,
         masqueradeIPv6PodTraffic: Bool? = nil,
         ipv6EgressInterface: String? = nil,
@@ -166,6 +168,7 @@ public struct MacOSKubeadmJoinOptions: Sendable, Equatable {
         self.runtimeClasses = runtimeClasses
         self.networkMode = networkMode
         self.enableDualStack = enableDualStack
+        self.interactiveCRI = interactiveCRI
         self.vmnetDisconnectRecovery = vmnetDisconnectRecovery
         self.masqueradeIPv6PodTraffic = masqueradeIPv6PodTraffic
         self.ipv6EgressInterface = ipv6EgressInterface

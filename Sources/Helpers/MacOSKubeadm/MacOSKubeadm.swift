@@ -68,6 +68,9 @@ extension MacOSKubeadm {
         @Flag(help: "Enable dual-stack Pod networking. Supported only with --network-mode full.")
         var enableDualStack: Bool = false
 
+        @Flag(name: .customLong("interactive-cri"), help: "Use interactive scheduling for kubelet and the CRI shim on dedicated desktop nodes.")
+        var interactiveCRI: Bool = false
+
         @Option(
             name: .customLong("vmnet-disconnect-recovery"),
             help: "Action after the vmnet helper disconnects: disabled, monitor, stop-sandbox, or reboot-node."
@@ -158,6 +161,7 @@ extension MacOSKubeadm {
                 runtimeClasses: resolvedRuntimeClasses + resolvedGUIRuntimeClasses,
                 networkMode: resolvedNetworkMode,
                 enableDualStack: enableDualStack,
+                interactiveCRI: interactiveCRI,
                 vmnetDisconnectRecovery: resolvedVMNetDisconnectRecovery,
                 masqueradeIPv6PodTraffic: disableIPv6Masquerade ? false : nil,
                 ipv6EgressInterface: ipv6EgressInterface,

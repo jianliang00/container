@@ -128,6 +128,11 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
     private let lifecycleCoordinator = CRIShimLifecycleCoordinator()
     private let listedStoppedSandboxes = Mutex<Set<CRIShimSandboxMetadata>>([])
     private let imageGCProtection: CRIShimImageGCProtection
+    private let provider: (any CRIShimRuntimeProvider)?
+
+    private func provider(for handler: String) -> (any CRIShimRuntimeProvider)? {
+        provider?.handler == handler ? provider : nil
+    }
     let sandboxImagePulls = CRIShimSandboxImagePulls()
 
     public init(
@@ -143,10 +148,12 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
         vmnetRecoveryController: CRIShimVMNetRecoveryController? = nil,
         streamingServer: CRIShimStreamingServer? = nil,
         handlerLogger: CRIShimGRPCHandlerLogger = .runtimeService(),
-        imageGCProtection: CRIShimImageGCProtection? = nil
+        imageGCProtection: CRIShimImageGCProtection? = nil,
+        provider: (any CRIShimRuntimeProvider)? = nil
     ) {
         self.config = config
         self.versionInfo = versionInfo
+        self.provider = provider
         self.metadataStore = metadataStore
         self.imageGCProtection = imageGCProtection ?? CRIShimImageGCProtection(config: config, metadataStore: metadataStore, runtimeManager: runtimeManager)
         self.readinessChecker = readinessChecker
@@ -306,6 +313,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             )
             try CRIShimUnsupportedFieldValidator.validate(request)
 
+            if let provider = provider(for: request.runtimeHandler) {
+                return try await provider.run(request)
+            }
             var handler = try config.resolveRuntimeHandler(request.runtimeHandler)
             // Validate before image pulls or any sandbox provisioning side effects.
             _ = try resolveCRIShimPodResources(annotations: request.config.annotations, defaults: handler.resources)
@@ -829,6 +839,10 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
         policy: MachineStateConfig? = nil,
         leaseIsActive: Bool = false
     ) async throws -> Runtime_V1_RemovePodSandboxResponse {
+        if let provider = provider(for: initialMetadata.runtimeHandler) {
+            try await provider.stopSandbox(initialMetadata.id, remove: true)
+            return Runtime_V1_RemovePodSandboxResponse()
+        }
         var metadata = initialMetadata
         let cleaner = CRIShimMachineStateRuntimeCleaner(runtimeManager: runtimeManager)
         let cleanupPreparation: CRIShimMachineStateRuntimeCleanupPreparation?
@@ -894,6 +908,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
         try await handlerLogger.handle(operation: CRIRuntimeOperation.execSync.rawValue) {
             var invocation = try makeCRIShimExecSyncInvocation(request)
             let metadata = try containerMetadata(id: invocation.containerID, operation: "ExecSync")
+            if let provider = provider(for: metadata.runtimeHandler) {
+                return try await provider.execSync(request, in: metadata)
+            }
             let sandbox = try sandboxMetadata(id: metadata.sandboxID, operation: "ExecSync")
             let workload = try await runtimeManager.inspectWorkload(
                 sandboxID: sandbox.runtimeSandboxID,
@@ -924,6 +941,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             }
             var invocation = try makeCRIShimExecStreamingInvocation(request)
             let metadata = try containerMetadata(id: invocation.containerID, operation: "Exec")
+            guard provider(for: metadata.runtimeHandler) == nil else {
+                throw CRIShimError.unsupported("streaming exec is unavailable for this runtime handler")
+            }
             let sandbox = try sandboxMetadata(id: metadata.sandboxID, operation: "Exec")
             let workload = try await runtimeManager.inspectWorkload(
                 sandboxID: sandbox.runtimeSandboxID,
@@ -952,6 +972,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             var invocation = try makeCRIShimPortForwardInvocation(request)
             let sandbox = try sandboxMetadata(id: invocation.sandboxID, operation: "PortForward")
             invocation.sandboxID = sandbox.runtimeSandboxID
+            if let provider = provider(for: sandbox.runtimeHandler) {
+                invocation.opener = try await provider.preparePortForward(invocation.ports, sandboxID: invocation.sandboxID)
+            }
             var response = Runtime_V1_PortForwardResponse()
             response.url = try await streamingServer.registerPortForwardURL(invocation)
             return response
@@ -1129,6 +1152,9 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                     )
                 }
 
+                if let provider = provider(for: sandbox.runtimeHandler) {
+                    return try await provider.create(request, in: sandbox)
+                }
                 let containerID = UUID().uuidString.lowercased()
                 let requestedImage = try CRIShimImageReference.resolve(request.config.image)
                 let workloadImage = try await findImage(reference: requestedImage)
@@ -1272,6 +1298,10 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                         "StartContainer requires a ready or running sandbox, got \(sandbox.state.rawValue)"
                     )
                 }
+                if let provider = provider(for: metadata.runtimeHandler) {
+                    try await provider.start(metadata)
+                    return Runtime_V1_StartContainerResponse()
+                }
                 if let expectedLease {
                     guard let currentLease = try machineStateLease(for: sandbox),
                         currentLease.hasSameBinding(as: expectedLease),
@@ -1385,6 +1415,10 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                         id: request.containerID,
                         operation: "StopContainer"
                     )
+                    if let provider = provider(for: metadata.runtimeHandler) {
+                        try await provider.stop(metadata.id, remove: false)
+                        return Runtime_V1_StopContainerResponse()
+                    }
                     let options = try makeCRIShimStopOptions(request)
                     if metadata.state == .exited {
                         return Runtime_V1_StopContainerResponse()
@@ -1474,6 +1508,10 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
     // Container lifecycle operations share the sandbox lifecycle lock. Callers
     // already hold it; acquiring a container lock here would invert lock order.
     private func removeContainerResourcesLocked(_ storedMetadata: CRIShimContainerMetadata) async throws {
+        if let provider = provider(for: storedMetadata.runtimeHandler) {
+            try await provider.stop(storedMetadata.id, remove: true)
+            return
+        }
         guard
             let metadata = try await reconciledContainerMetadataLocked(storedMetadata, purpose: .remove)
         else {
@@ -1635,6 +1673,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
         _ metadata: CRIShimContainerMetadata,
         purpose: ContainerObservationPurpose
     ) async throws -> CRIShimContainerMetadata? {
+        if provider(for: metadata.runtimeHandler) != nil { return metadata }
         if purpose != .status,
             metadata.state == .exited || metadata.state == .removed
         {
@@ -1897,6 +1936,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
         for metadata: CRIShimSandboxMetadata,
         hasActiveContainers: Bool
     ) async throws -> (metadata: CRIShimSandboxMetadata, snapshot: SandboxSnapshot?)? {
+        if provider(for: metadata.runtimeHandler) != nil { return (metadata, nil) }
         switch try await confirmedSandboxObservation(for: metadata) {
         case .snapshot(let snapshot):
             var observed = metadata.applying(sandboxSnapshot: snapshot)
@@ -2062,6 +2102,10 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
     }
 
     private func stopSandboxResources(metadata: inout CRIShimSandboxMetadata) async throws {
+        if let provider = provider(for: metadata.runtimeHandler) {
+            try await provider.stopSandbox(metadata.id, remove: false)
+            return
+        }
         var firstError: (any Error)?
         func record(_ error: any Error) {
             if firstError == nil {
@@ -2334,12 +2378,15 @@ public final class CRIShimImageServiceProvider: Runtime_V1_ImageServiceAsyncProv
     private let imageManager: any CRIShimImageManaging
     private let protection: CRIShimImageGCProtection
     private let handlerLogger: CRIShimGRPCHandlerLogger
+    private let images: (any CRIShimImageProvider)?
 
     public init(
         imageManager: any CRIShimImageManaging = ContainerKitCRIShimImageManager(),
         handlerLogger: CRIShimGRPCHandlerLogger = .imageService(),
-        protection: CRIShimImageGCProtection = CRIShimImageGCProtection()
+        protection: CRIShimImageGCProtection = CRIShimImageGCProtection(),
+        images: (any CRIShimImageProvider)? = nil
     ) {
+        self.images = images
         self.imageManager = imageManager
         self.protection = protection
         self.handlerLogger = handlerLogger
@@ -2354,6 +2401,10 @@ public final class CRIShimImageServiceProvider: Runtime_V1_ImageServiceAsyncProv
             let reference = request.hasFilter && request.filter.hasImage ? try? CRIShimImageReference.resolve(request.filter.image) : nil
             let images = try await imageManager.listImages(matching: reference, protectedReferences: protection.references())
             response.images = images.map(makeCRIImage)
+            for record in try await self.images?.list() ?? [] {
+                if let reference, reference != record.reference, reference != record.digest, !record.repoDigests.contains(reference) { continue }
+                response.images.append(makeCRIImage(record))
+            }
             return response
         }
     }
@@ -2365,8 +2416,12 @@ public final class CRIShimImageServiceProvider: Runtime_V1_ImageServiceAsyncProv
         try await handlerLogger.handle(operation: CRIImageOperation.imageStatus.rawValue) {
             do {
                 let reference = try CRIShimImageReference.resolve(request.image)
-                let image = try await findImage(reference: reference)
                 var response = Runtime_V1_ImageStatusResponse()
+                if let images, images.handles(reference) {
+                    if let record = try await images.status(reference) { response.image = makeCRIImage(record) }
+                    return response
+                }
+                let image = try await findImage(reference: reference)
                 response.image = makeCRIImage(image)
                 if request.verbose {
                     response.info = ["image": jsonString(image.info)]
@@ -2384,6 +2439,10 @@ public final class CRIShimImageServiceProvider: Runtime_V1_ImageServiceAsyncProv
     ) async throws -> Runtime_V1_RemoveImageResponse {
         try await handlerLogger.handle(operation: CRIImageOperation.removeImage.rawValue) {
             let reference = try CRIShimImageReference.resolve(request.image)
+            if let images, images.handles(reference) {
+                try await images.remove(reference)
+                return Runtime_V1_RemoveImageResponse()
+            }
             try await protection.withRemoval { protectedReferences in
                 let references = try removableCRIImageReferences(
                     await self.imageManager.listImages(), reference: reference, protectedReferences: protectedReferences
@@ -2400,6 +2459,11 @@ public final class CRIShimImageServiceProvider: Runtime_V1_ImageServiceAsyncProv
     ) async throws -> Runtime_V1_PullImageResponse {
         try await handlerLogger.handle(operation: CRIImageOperation.pullImage.rawValue) {
             let reference = try CRIShimImageReference.resolve(request.image)
+            if let images, images.handles(reference) {
+                var response = Runtime_V1_PullImageResponse()
+                response.imageRef = try await images.pull(reference, request: request).digest
+                return response
+            }
             let authentication = try CRIShimImagePullAuthentication.resolve(request)
             let image = try await imageManager.pullImage(reference: reference, authentication: authentication)
             var response = Runtime_V1_PullImageResponse()

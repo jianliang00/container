@@ -832,7 +832,7 @@ public final class CRIShimMetadataStore: @unchecked Sendable {
         }
     }
 
-    func updateSandbox(
+    public func updateSandbox(
         id: String,
         _ update: (inout CRIShimSandboxMetadata) -> Void
     ) throws -> CRIShimSandboxMetadata? {
@@ -850,7 +850,7 @@ public final class CRIShimMetadataStore: @unchecked Sendable {
         }
     }
 
-    func updateContainer(
+    public func updateContainer(
         id: String,
         expectedLifecycleVersion: UInt64? = nil,
         _ update: (inout CRIShimContainerMetadata) -> Void

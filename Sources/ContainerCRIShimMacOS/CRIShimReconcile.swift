@@ -307,9 +307,14 @@ public struct CRIShimReconcileExecutor {
     public func execute(
         metadataStore: CRIShimMetadataStore,
         runtimeSnapshots: CRIShimRuntimeSnapshotInventory,
-        now: Date = Date()
+        now: Date = Date(),
+        excludingHandler: String? = nil
     ) throws -> CRIShimReconcileExecutionResult {
-        let storeSnapshot = try metadataStore.snapshot()
+        var storeSnapshot = try metadataStore.snapshot()
+        if let excludingHandler {
+            storeSnapshot.sandboxes.removeAll { $0.runtimeHandler == excludingHandler }
+            storeSnapshot.containers.removeAll { $0.runtimeHandler == excludingHandler }
+        }
         let plan = reconciler.makePlan(
             store: storeSnapshot,
             inventory: runtimeSnapshots.makeInventory(store: storeSnapshot, now: now)
@@ -339,6 +344,7 @@ public struct CRIShimMetadataReconcileStartupTask: CRIShimServerStartupTask {
     private let metadataStore: CRIShimMetadataStore
     private let runtimeManager: any CRIShimRuntimeManaging
     private let executor: CRIShimReconcileExecutor
+    private let provider: (any CRIShimRuntimeProvider)?
     private let machineStatePolicy: MachineStateConfig?
     private let machineStateLeaseReconciler: CRIShimMachineStateLeaseReconciler
 
@@ -346,12 +352,14 @@ public struct CRIShimMetadataReconcileStartupTask: CRIShimServerStartupTask {
         metadataStore: CRIShimMetadataStore,
         runtimeManager: any CRIShimRuntimeManaging,
         executor: CRIShimReconcileExecutor = CRIShimReconcileExecutor(),
-        machineStatePolicy: MachineStateConfig? = nil
+        machineStatePolicy: MachineStateConfig? = nil,
+        provider: (any CRIShimRuntimeProvider)? = nil
     ) {
         self.metadataStore = metadataStore
         self.runtimeManager = runtimeManager
         self.executor = executor
         self.machineStatePolicy = machineStatePolicy
+        self.provider = provider
         self.machineStateLeaseReconciler = CRIShimMachineStateLeaseReconciler()
     }
 
@@ -394,9 +402,10 @@ public struct CRIShimMetadataReconcileStartupTask: CRIShimServerStartupTask {
                 leases: machineStateLeases
             )
         }
+        try await provider?.reconcile()
         try executor.execute(
             metadataStore: metadataStore,
-            runtimeSnapshots: CRIShimRuntimeSnapshotInventory(sandboxes: snapshots)
+            runtimeSnapshots: CRIShimRuntimeSnapshotInventory(sandboxes: snapshots), excludingHandler: provider?.handler
         )
         withExtendedLifetime(admissionLocks) {}
     }

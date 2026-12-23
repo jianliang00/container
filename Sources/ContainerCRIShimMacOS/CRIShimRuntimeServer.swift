@@ -91,66 +91,19 @@ public final class CRIShimGRPCServer: CRIShimServerLifecycle, @unchecked Sendabl
         socketPath: String,
         config: CRIShimConfig,
         versionInfo: CRIShimRuntimeVersionInfo = CRIShimRuntimeVersionInfo(),
-        runtimeManager: any CRIShimRuntimeManaging = ContainerKitCRIShimRuntimeManager(),
-        imageManager: any CRIShimImageManaging = ContainerKitCRIShimImageManager(),
-        cniManager: any CRIShimCNIManaging = ProcessCRIShimCNIManager()
-    ) throws {
-        let stateDirectoryURL = URL(fileURLWithPath: config.normalizedStateDirectory)
-        let metadataStore = try CRIShimMetadataStore(rootURL: stateDirectoryURL)
-        let imageGCProtection = CRIShimImageGCProtection(config: config, metadataStore: metadataStore, runtimeManager: runtimeManager)
-        let logManager = CRIShimLogManager(stateDirectoryURL: stateDirectoryURL)
-        let streamingServer = CRIShimStreamingServer(
-            config: config,
-            runtimeManager: runtimeManager
-        )
-        let startupTasks: [any CRIShimServerStartupTask] = [
-            CRIShimMachineStateDirectoryStartupTask(policy: config.machineState),
-            CRIShimMetadataReconcileStartupTask(
-                metadataStore: metadataStore,
-                runtimeManager: runtimeManager,
-                machineStatePolicy: config.machineState
-            ),
-            CRIShimLogReconcileStartupTask(
-                metadataStore: metadataStore,
-                runtimeManager: runtimeManager,
-                logManager: logManager
-            ),
-        ]
-        self.init(
-            socketPath: socketPath,
-            serviceProviders: [
-                CRIShimRuntimeServiceProvider(
-                    config: config,
-                    metadataStore: metadataStore,
-                    versionInfo: versionInfo,
-                    runtimeManager: runtimeManager,
-                    imageManager: imageManager,
-                    cniManager: cniManager,
-                    logManager: logManager,
-                    streamingServer: streamingServer,
-                    imageGCProtection: imageGCProtection
-                ),
-                CRIShimImageServiceProvider(imageManager: imageManager, protection: imageGCProtection),
-            ],
-            eventLoopGroup: MultiThreadedEventLoopGroup(numberOfThreads: System.coreCount),
-            ownsEventLoopGroup: true,
-            startupTasks: startupTasks,
-            streamingServer: streamingServer
-        )
-    }
-
-    public convenience init(
-        socketPath: String,
-        config: CRIShimConfig,
-        versionInfo: CRIShimRuntimeVersionInfo,
-        eventLoopGroup: any EventLoopGroup,
+        eventLoopGroup: (any EventLoopGroup)? = nil,
         readinessChecker: any CRIShimReadinessChecking = ContainerKitCRIShimReadinessChecker(),
         runtimeManager: any CRIShimRuntimeManaging = ContainerKitCRIShimRuntimeManager(),
         imageManager: any CRIShimImageManaging = ContainerKitCRIShimImageManager(),
-        cniManager: any CRIShimCNIManaging = ProcessCRIShimCNIManager()
+        cniManager: any CRIShimCNIManaging = ProcessCRIShimCNIManager(),
+        makeProvider: (CRIShimMetadataStore) throws -> (any CRIShimRuntimeProvider)? = { _ in nil }
     ) throws {
         let stateDirectoryURL = URL(fileURLWithPath: config.normalizedStateDirectory)
         let metadataStore = try CRIShimMetadataStore(rootURL: stateDirectoryURL)
+        let provider = try makeProvider(metadataStore)
+        if let handler = provider?.handler, handler.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || config.runtimeHandlers[handler] != nil {
+            throw CRIShimError.invalidArgument("runtime provider must use a distinct, non-empty handler")
+        }
         let imageGCProtection = CRIShimImageGCProtection(config: config, metadataStore: metadataStore, runtimeManager: runtimeManager)
         let logManager = CRIShimLogManager(stateDirectoryURL: stateDirectoryURL)
         let streamingServer = CRIShimStreamingServer(
@@ -162,7 +115,8 @@ public final class CRIShimGRPCServer: CRIShimServerLifecycle, @unchecked Sendabl
             CRIShimMetadataReconcileStartupTask(
                 metadataStore: metadataStore,
                 runtimeManager: runtimeManager,
-                machineStatePolicy: config.machineState
+                machineStatePolicy: config.machineState,
+                provider: provider
             ),
             CRIShimLogReconcileStartupTask(
                 metadataStore: metadataStore,
@@ -183,11 +137,13 @@ public final class CRIShimGRPCServer: CRIShimServerLifecycle, @unchecked Sendabl
                     cniManager: cniManager,
                     logManager: logManager,
                     streamingServer: streamingServer,
-                    imageGCProtection: imageGCProtection
+                    imageGCProtection: imageGCProtection,
+                    provider: provider
                 ),
-                CRIShimImageServiceProvider(imageManager: imageManager, protection: imageGCProtection),
+                CRIShimImageServiceProvider(imageManager: imageManager, protection: imageGCProtection, images: provider?.images),
             ],
-            eventLoopGroup: eventLoopGroup,
+            eventLoopGroup: eventLoopGroup ?? MultiThreadedEventLoopGroup(numberOfThreads: System.coreCount),
+            ownsEventLoopGroup: eventLoopGroup == nil,
             startupTasks: startupTasks,
             streamingServer: streamingServer
         )

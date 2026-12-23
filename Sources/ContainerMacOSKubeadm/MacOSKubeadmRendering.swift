@@ -448,7 +448,7 @@ public enum MacOSKubeadmRenderer {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    public static func criShimPlist(containerServiceUserID: Int = 0) -> String {
+    public static func criShimPlist(containerServiceUserID: Int = 0, interactive: Bool = false) -> String {
         launchdPlist(
             label: "com.apple.container.cri-shim-macos",
             programArguments: [
@@ -459,7 +459,8 @@ public enum MacOSKubeadmRenderer {
                 "--config",
                 "/etc/kubernetes/container-cri-shim-macos-config.json",
             ],
-            logPath: "/var/log/container-cri-shim-macos.log"
+            logPath: "/var/log/container-cri-shim-macos.log",
+            interactive: interactive
         )
     }
 
@@ -562,7 +563,8 @@ public enum MacOSKubeadmRenderer {
         nodeName: String,
         sandboxImage: String,
         networkMode: MacOSKubeadmNetworkMode = .full,
-        nodeIPAddresses: [String] = []
+        nodeIPAddresses: [String] = [],
+        interactive: Bool = false
     ) -> String {
         let nodeLabels = [
             "kubernetes.io/os=darwin",
@@ -611,7 +613,8 @@ public enum MacOSKubeadmRenderer {
         return launchdPlist(
             label: "com.apple.container.kubelet",
             programArguments: programArguments,
-            logPath: "/var/log/kubelet.log"
+            logPath: "/var/log/kubelet.log",
+            interactive: interactive
         )
     }
 
@@ -619,6 +622,7 @@ public enum MacOSKubeadmRenderer {
         label: String,
         programArguments: [String],
         logPath: String?,
+        interactive: Bool = false,
         keepAlive: LaunchdKeepAlive? = .always,
         throttleInterval: Int? = nil,
         environmentVariables: [String: String] = [:],
@@ -628,6 +632,8 @@ public enum MacOSKubeadmRenderer {
             "        <string>\(xmlEscape(argument))</string>"
         }.joined(separator: "\n")
 
+        // Both kubelet and CRI forward the interactive session. The VM inherits the shim's scheduling class.
+        let processType = interactive ? "    <key>ProcessType</key>\n    <string>Interactive</string>\n" : ""
         let keepAliveValue: String
         switch keepAlive {
         case .always?:
@@ -708,7 +714,7 @@ public enum MacOSKubeadmRenderer {
                 <array>
             \(arguments)
                 </array>
-            \(environmentValue)
+            \(processType)\(environmentValue)
             \(sessionTypeValue)
                 <key>RunAtLoad</key>
                 <true/>

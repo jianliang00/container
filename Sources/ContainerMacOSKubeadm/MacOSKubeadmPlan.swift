@@ -410,7 +410,8 @@ public enum MacOSKubeadmPlanner {
                 action: .writeFile(
                     path: options.rooted("/Library/LaunchDaemons/com.apple.container.cri-shim-macos.plist"),
                     contents: MacOSKubeadmRenderer.criShimPlist(
-                        containerServiceUserID: options.containerServiceUserID
+                        containerServiceUserID: options.containerServiceUserID,
+                        interactive: options.interactiveCRI
                     ),
                     mode: 0o644,
                     sensitive: false
@@ -424,7 +425,8 @@ public enum MacOSKubeadmPlanner {
                         nodeName: options.nodeName,
                         sandboxImage: options.sandboxImage,
                         networkMode: options.networkMode,
-                        nodeIPAddresses: options.nodeIPAddresses
+                        nodeIPAddresses: options.nodeIPAddresses,
+                        interactive: options.interactiveCRI
                     ),
                     mode: 0o644,
                     sensitive: false

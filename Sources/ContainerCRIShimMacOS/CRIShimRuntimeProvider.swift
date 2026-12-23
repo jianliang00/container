@@ -28,7 +28,7 @@ public protocol CRIShimRuntimeProvider: Sendable {
     var handler: String { get }
     var images: (any CRIShimImageProvider)? { get }
     func reconcile() async throws
-    func run(_ request: Runtime_V1_RunPodSandboxRequest) async throws -> Runtime_V1_RunPodSandboxResponse
+    func run(_ request: Runtime_V1_RunPodSandboxRequest, resources: CRIShimPodResourceRequest) async throws -> Runtime_V1_RunPodSandboxResponse
     func create(_ request: Runtime_V1_CreateContainerRequest, in sandbox: CRIShimSandboxMetadata) async throws -> Runtime_V1_CreateContainerResponse
     func start(_ metadata: CRIShimContainerMetadata) async throws
     func stop(_ id: String, remove: Bool) async throws

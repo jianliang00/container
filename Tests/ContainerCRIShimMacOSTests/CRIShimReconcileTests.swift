@@ -23,6 +23,29 @@ import Testing
 
 struct CRIShimReconcileTests {
     @Test
+    func providerDiscoveryAndResourceBudgets() throws {
+        let config = CRIShimConfig(runtimeHandlers: ["macos": .init()])
+        #expect(runtimeHandlers(from: config, additional: nil).map(\.name) == ["", "macos"])
+        #expect(runtimeHandlers(from: config, additional: "external").map(\.name) == ["", "external", "macos"])
+        var annotations = [
+            CRIShimPodResourceAnnotation.version: "v1alpha2",
+            CRIShimPodResourceAnnotation.cpuMillis: "1250",
+            CRIShimPodResourceAnnotation.memoryBytes: "4294967296",
+        ]
+        let request = try CRIShimPodResourceRequest(annotations: annotations)
+        #expect(request.cpuMillis == 1250)
+        #expect(request.memoryBytes == 4_294_967_296)
+        #expect(try CRIShimPodResourceRequest(annotations: [:]).cpuMillis == nil)
+        for key in [CRIShimPodResourceAnnotation.cpuMillis, CRIShimPodResourceAnnotation.memoryBytes] {
+            var invalid = annotations
+            invalid[key] = "0"
+            #expect(throws: CRIShimError.self) { try CRIShimPodResourceRequest(annotations: invalid) }
+        }
+        annotations.removeValue(forKey: CRIShimPodResourceAnnotation.version)
+        #expect(throws: CRIShimError.self) { try CRIShimPodResourceRequest(annotations: annotations) }
+    }
+
+    @Test
     func executorLeavesProviderResourcesToTheirOwner() throws {
         let root = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

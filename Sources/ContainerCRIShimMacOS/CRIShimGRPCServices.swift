@@ -206,7 +206,7 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
                 makeRuntimeCondition(snapshot.network),
             ]
             response.status = status
-            response.runtimeHandlers = runtimeHandlers(from: config)
+            response.runtimeHandlers = runtimeHandlers(from: config, additional: provider?.handler)
             response.features = Runtime_V1_RuntimeFeatures()
             if request.verbose {
                 response.info = snapshot.info
@@ -314,7 +314,8 @@ public final class CRIShimRuntimeServiceProvider: Runtime_V1_RuntimeServiceAsync
             try CRIShimUnsupportedFieldValidator.validate(request)
 
             if let provider = provider(for: request.runtimeHandler) {
-                return try await provider.run(request)
+                let resources = try CRIShimPodResourceRequest(annotations: request.config.annotations)
+                return try await provider.run(request, resources: resources)
             }
             var handler = try config.resolveRuntimeHandler(request.runtimeHandler)
             // Validate before image pulls or any sandbox provisioning side effects.
@@ -2758,9 +2759,11 @@ private func makeRuntimeCondition(
     return condition
 }
 
-private func runtimeHandlers(from config: CRIShimConfig) -> [Runtime_V1_RuntimeHandler] {
+func runtimeHandlers(from config: CRIShimConfig, additional: String?) -> [Runtime_V1_RuntimeHandler] {
     var handlers: [Runtime_V1_RuntimeHandler] = [makeRuntimeHandler(name: "")]
-    handlers.append(contentsOf: config.runtimeHandlers.keys.sorted().map { makeRuntimeHandler(name: $0) })
+    var names = Set(config.runtimeHandlers.keys)
+    if let additional { names.insert(additional) }
+    handlers.append(contentsOf: names.sorted().map { makeRuntimeHandler(name: $0) })
     return handlers
 }
 

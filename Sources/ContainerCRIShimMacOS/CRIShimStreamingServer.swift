@@ -2071,10 +2071,7 @@ private final class CRIShimPortForwardSPDYHandler: ChannelInboundHandler, Remova
             var unownedControlConnection: CRIShimBackendControlConnection?
             var unownedWriter: FileHandleByteWriter?
             do {
-                let openedHandle = try await runtimeManager.streamPortForward(
-                    sandboxID: invocation.sandboxID,
-                    port: launch.port
-                )
+                let openedHandle = try await invocation.open(port: launch.port, using: runtimeManager)
                 unownedHandle = openedHandle
                 let controlConnection = try CRIShimBackendControlConnection(
                     duplicating: openedHandle.fileDescriptor
@@ -3681,10 +3678,7 @@ private final class CRIShimStreamingWebSocketHandler: ChannelDuplexHandler, Remo
                 return
             }
             unownedTunnelLease = tunnelLease
-            let handle = try await runtimeManager.streamPortForward(
-                sandboxID: state.invocation.sandboxID,
-                port: launch.port
-            )
+            let handle = try await state.invocation.open(port: launch.port, using: runtimeManager)
             openedHandle = handle
             let controlConnection = try CRIShimBackendControlConnection(
                 duplicating: handle.fileDescriptor

@@ -490,6 +490,13 @@ struct CRIShimExecStreamingInvocation {
 }
 
 struct CRIShimPortForwardInvocation {
+    var opener: CRIShimPortOpener?
+
+    func open(port: UInt32, using runtime: any CRIShimRuntimeManaging) async throws -> FileHandle {
+        if let opener { return try await opener(port) }
+        return try await runtime.streamPortForward(sandboxID: sandboxID, port: port)
+    }
+
     var sandboxID: String
     var ports: [UInt32]
 }

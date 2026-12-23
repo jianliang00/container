@@ -167,7 +167,7 @@ func removeCRIShimCoreLabels(_ labels: [String: String]) -> [String: String] {
     labels.filter { key, _ in key != CRIShimCoreLabel.sandboxMetadata }
 }
 
-func makeCRIShimContainerMetadata(
+public func makeCRIShimContainerMetadata(
     id: String,
     request: Runtime_V1_CreateContainerRequest,
     sandbox: CRIShimSandboxMetadata,

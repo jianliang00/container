@@ -20,6 +20,24 @@ import Testing
 @testable import ContainerMacOSKubeadm
 
 struct MacOSKubeadmPlanTests {
+    @Test(arguments: [false, true])
+    func interactiveSchedulingIsScopedToDesktopTransport(enabled: Bool) throws {
+        var options = try makeOptions(startServices: false)
+        #expect(!options.interactiveCRI)
+        options.interactiveCRI = enabled
+        let plan = try MacOSKubeadmPlanner.joinPlan(options: options)
+        let transport: Set = ["com.apple.container.cri-shim-macos", "com.apple.container.kubelet"]
+        var interactive = Set<String>()
+        for step in plan.steps {
+            guard case .writeFile(let path, let contents, _, _) = step.action, path.hasSuffix(".plist") else { continue }
+            let plist = try #require(PropertyListSerialization.propertyList(from: Data(contents.utf8), format: nil) as? [String: Any])
+            if plist["ProcessType"] as? String == "Interactive" {
+                interactive.insert(try #require(plist["Label"] as? String))
+            }
+        }
+        #expect(interactive == (enabled ? transport : []))
+    }
+
     @Test func joinPlanRendersExpectedNodeConfiguration() throws {
         let options = try makeOptions(startServices: false)
         #expect(!options.enableDualStack)

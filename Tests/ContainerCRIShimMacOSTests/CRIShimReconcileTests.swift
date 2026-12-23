@@ -22,6 +22,45 @@ import Testing
 @testable import ContainerResource
 
 struct CRIShimReconcileTests {
+    @Test
+    func executorLeavesProviderResourcesToTheirOwner() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try CRIShimMetadataStore(rootURL: root)
+        let now = Date()
+        for handler in ["macos", "external"] {
+            try store.upsertSandbox(
+                CRIShimSandboxMetadata(
+                    id: handler, runtimeHandler: handler, sandboxImage: "example.com/image:1",
+                    state: .released, createdAt: now, updatedAt: now))
+            try store.upsertContainer(
+                CRIShimContainerMetadata(
+                    id: handler + "-workload", sandboxID: handler, name: "guest",
+                    image: "example.com/image:1", runtimeHandler: handler, state: .removed, createdAt: now))
+        }
+        _ = try CRIShimReconcileExecutor().execute(
+            metadataStore: store, runtimeSnapshots: CRIShimRuntimeSnapshotInventory(), excludingHandler: "external")
+        #expect(try store.listSandboxes().map(\.id) == ["external"])
+        #expect(try store.listContainers().map(\.id) == ["external-workload"])
+    }
+
+    @Test
+    func portOpenerDoesNotFallBackToDefaultRuntime() async throws {
+        let expected = FileHandle.nullDevice
+        let invocation = CRIShimPortForwardInvocation(
+            opener: { port in
+                guard port == 8080 else { throw CRIShimError.unsupported("unbound port") }
+                return expected
+            },
+            sandboxID: "sandbox", ports: [8080])
+        let runtime = ContainerKitCRIShimRuntimeManager()
+        let handle = try await invocation.open(port: 8080, using: runtime)
+        #expect(handle === expected)
+        await #expect(throws: CRIShimError.unsupported("unbound port")) {
+            try await invocation.open(port: 8081, using: runtime)
+        }
+    }
+
     @Test(arguments: [false, true], [false, true])
     func stableRuntimeIdentityKeepsCanonicalMetadataAndLeaseAcrossReconcile(mismatchedRuntimeIdentity: Bool, persistedMetadata: Bool) throws {
         let root = makeTemporaryDirectory()
